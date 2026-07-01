@@ -2,10 +2,10 @@
 filename: "_ai/backlog/active/260701_1700__IMPLEMENTATION_PLAN__new-plugin-rebuild.md"
 title: "Phase 2: New Topdata Redirect SW6 Plugin — Complete Rebuild"
 createdAt: 2026-07-01 17:00
-updatedAt: 2026-07-01 17:00
+updatedAt: 2026-07-01 17:30
 status: draft
 priority: critical
-tags: [rebuild, redirect, groups, regex, import, admin-ui]
+tags: [rebuild, redirect, groups, regex, import, admin-ui, redis, hit-counting]
 estimatedComplexity: complex
 documentType: IMPLEMENTATION_PLAN
 ---
@@ -44,6 +44,7 @@ The plugin decorates `Shopware\Core\Framework\Routing\CanonicalRedirectService` 
 - Full admin UI (Vue.js) with drag-and-drop reordering
 - CLI commands for import/export and management
 - Migration path from the old `ScopPlatformRedirecter` plugin
+- Optional Redis-based rule hit counting with a dedicated CLI stats command
 
 ## Project Environment
 
@@ -898,8 +899,10 @@ class SuccessorRedirectCollection extends EntityCollection
 | # | File | Purpose |
 |---|------|---------|
 | 15 | `src/Decorator/CanonicalRedirectServiceDecorator.php` | [NEW] The unified pipeline decorator |
-| 16 | `src/Resources/config/services.xml` | [MODIFY] Register all services |
-| 17 | `src/Resources/config/config.xml` | [MODIFY] Plugin configuration |
+| 16 | `src/Service/HitCounterService.php` | [NEW] Redis-backed rule hit counting service |
+| 17 | `src/Command/HitStatsCommand.php` | [NEW] CLI command to view/reset hit stats |
+| 18 | `src/Resources/config/services.xml` | [MODIFY] Register all services |
+| 19 | `src/Resources/config/config.xml` | [MODIFY] Plugin configuration |
 
 ---
 
@@ -924,6 +927,7 @@ use Symfony\Component\HttpFoundation\Request;
 use Topdata\TopdataRedirectSW6\Entity\RedirectGroup\RedirectGroupEntity;
 use Topdata\TopdataRedirectSW6\Entity\RegexRule\RegexRuleEntity;
 use Topdata\TopdataRedirectSW6\Entity\SuccessorRedirect\SuccessorRedirectEntity;
+use Topdata\TopdataRedirectSW6\Service\HitCounterService;
 
 class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
 {
@@ -933,6 +937,7 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
     private readonly EntityRepository $regexRuleRepository;
     private readonly EntityRepository $successorRepository;
     private readonly EntityRepository $seoUrlRepository;
+    private readonly HitCounterService $hitCounter;
 
     public function __construct(
         CanonicalRedirectService $inner,
@@ -943,6 +948,7 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
         EntityRepository $regexRuleRepository,
         EntityRepository $successorRepository,
         EntityRepository $seoUrlRepository,
+        HitCounterService $hitCounter,
     ) {
         parent::__construct($configService, $extensionDispatcher);
         $this->inner = $inner;
@@ -951,6 +957,7 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
         $this->regexRuleRepository = $regexRuleRepository;
         $this->successorRepository = $successorRepository;
         $this->seoUrlRepository = $seoUrlRepository;
+        $this->hitCounter = $hitCounter;
     }
 
     public function getRedirect(Request $request): ?\Symfony\Component\HttpFoundation\Response
@@ -976,6 +983,9 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
                     $targetUrl = $redirect->getTargetUrl() ?? '/';
                     $httpCode = $redirect->getHttpCode() ?? $item->getDefaultHttpCode();
 
+                    $this->hitCounter->hit('group', $item->getId());
+                    $this->hitCounter->hit('redirect', $redirect->getId());
+
                     $targetUrl = $this->normalizeTargetUrl($targetUrl);
 
                     return new RedirectResponse($targetUrl, $httpCode);
@@ -983,12 +993,14 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
             } elseif ($item instanceof RegexRuleEntity) {
                 $targetUrl = $this->matchRegex($item, $requestUri);
                 if ($targetUrl !== null) {
+                    $this->hitCounter->hit('regex_rule', $item->getId());
                     $targetUrl = $this->normalizeTargetUrl($targetUrl);
                     return new RedirectResponse($targetUrl, $item->getHttpCode());
                 }
             } elseif ($item instanceof SuccessorRedirectEntity) {
                 $targetUrl = $this->matchSuccessor($item, $requestUri, $context);
                 if ($targetUrl !== null) {
+                    $this->hitCounter->hit('successor_redirect', $item->getId());
                     $targetUrl = $this->normalizeTargetUrl($targetUrl);
                     return new RedirectResponse($targetUrl, $item->getHttpCode());
                 }
@@ -1182,6 +1194,307 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
 
 ---
 
+### Phase 2.2b: Redis Rule-Hit Counting
+
+An optional Redis-backed hit counter that records how many times each redirect rule is matched. Useful for analytics, identifying dead rules, and measuring redirect traffic.
+
+**Key design decisions:**
+- Counts are stored in Redis (fast, no DB writes on the hot path) using `INCR` on keys: `tdr:hit:{entityType}:{entityId}`
+- Entity types: `group`, `redirect`, `regex_rule`, `successor_redirect`
+- Counts are never deleted on rule update/delete — they accumulate. A CLI command provides reset functionality.
+- The feature is opt-in via `config.xml` (`enableRedisHitCounting`). When disabled, the `HitCounterService` becomes a no-op.
+- Shopware bundles a Redis connection natively. The plugin expects a configured `redis` connection — if unavailable, the counter degrades gracefully (logs a warning, no-ops).
+
+**Integration into the pipeline:** The `CanonicalRedirectServiceDecorator` calls `$this->hitCounter->hit(...)` for each entity type after a successful match. The hit counter is the **last action** before returning the `RedirectResponse` — it must never delay or break the redirect.
+
+---
+
+#### [NEW FILE] `src/Service/HitCounterService.php`
+
+```php
+<?php declare(strict_types=1);
+
+namespace Topdata\TopdataRedirectSW6\Service;
+
+use Psr\Log\LoggerInterface;
+use Shopware\Core\Framework\Adapter\Cache\Redis\RedisConnection;
+
+class HitCounterService
+{
+    private const KEY_PREFIX = 'tdr:hit';
+
+    private readonly ?\Redis $redis;
+
+    public function __construct(
+        ?RedisConnection $redisConnection,
+        private readonly LoggerInterface $logger,
+        private readonly bool $enabled,
+    ) {
+        $this->redis = $redisConnection?->getRedis();
+    }
+
+    public function hit(string $entityType, string $entityId): void
+    {
+        if (!$this->enabled || $this->redis === null) {
+            return;
+        }
+
+        try {
+            $key = \sprintf('%s:%s:%s', self::KEY_PREFIX, $entityType, $entityId);
+            $this->redis->incr($key);
+        } catch (\Throwable $e) {
+            $this->logger->warning('HitCounterService: Redis INCR failed', [
+                'exception' => $e->getMessage(),
+                'entityType' => $entityType,
+                'entityId' => $entityId,
+            ]);
+        }
+    }
+
+    public function get(string $entityType, string $entityId): int
+    {
+        if ($this->redis === null) {
+            return 0;
+        }
+
+        try {
+            $key = \sprintf('%s:%s:%s', self::KEY_PREFIX, $entityType, $entityId);
+            $val = $this->redis->get($key);
+
+            return $val !== false ? (int) $val : 0;
+        } catch (\Throwable) {
+            return 0;
+        }
+    }
+
+    /**
+     * @return array<string, int> keyed by entity ID
+     */
+    public function getAll(string $entityType): array
+    {
+        if ($this->redis === null) {
+            return [];
+        }
+
+        try {
+            $pattern = \sprintf('%s:%s:*', self::KEY_PREFIX, $entityType);
+            $keys = $this->redis->keys($pattern);
+            if ($keys === false || \count($keys) === 0) {
+                return [];
+            }
+
+            $result = [];
+            $prefixLen = \strlen(self::KEY_PREFIX) + 1 + \strlen($entityType) + 1;
+
+            $values = $this->redis->mget($keys);
+            if ($values === false) {
+                return [];
+            }
+
+            foreach ($keys as $i => $key) {
+                $entityId = \substr($key, $prefixLen);
+                $result[$entityId] = isset($values[$i]) ? (int) $values[$i] : 0;
+            }
+
+            return $result;
+        } catch (\Throwable) {
+            return [];
+        }
+    }
+
+    public function reset(string $entityType, string $entityId): void
+    {
+        if ($this->redis === null) {
+            return;
+        }
+
+        try {
+            $key = \sprintf('%s:%s:%s', self::KEY_PREFIX, $entityType, $entityId);
+            $this->redis->del($key);
+        } catch (\Throwable) {
+        }
+    }
+
+    public function resetAll(?string $entityType = null): void
+    {
+        if ($this->redis === null) {
+            return;
+        }
+
+        try {
+            $pattern = $entityType !== null
+                ? \sprintf('%s:%s:*', self::KEY_PREFIX, $entityType)
+                : \sprintf('%s:*', self::KEY_PREFIX);
+
+            $keys = $this->redis->keys($pattern);
+            if ($keys !== false && \count($keys) > 0) {
+                $this->redis->del($keys);
+            }
+        } catch (\Throwable) {
+        }
+    }
+
+    public function isAvailable(): bool
+    {
+        return $this->enabled && $this->redis !== null;
+    }
+}
+```
+
+---
+
+#### [NEW FILE] `src/Command/HitStatsCommand.php`
+
+```php
+<?php declare(strict_types=1);
+
+namespace Topdata\TopdataRedirectSW6\Command;
+
+use Shopware\Core\Framework\Context;
+use Shopware\Core\Framework\DataAbstractionLayer\EntityRepository;
+use Shopware\Core\Framework\DataAbstractionLayer\Search\Criteria;
+use Symfony\Component\Console\Attribute\AsCommand;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Input\InputOption;
+use Symfony\Component\Console\Output\OutputInterface;
+use Topdata\TopdataFoundationSW6\Util\CliLogger;
+use Topdata\TopdataRedirectSW6\Service\HitCounterService;
+
+#[AsCommand(
+    name: 'topdata:redirect:hit-stats',
+    description: 'Show or reset Redis hit counters for redirect rules'
+)]
+class HitStatsCommand extends Command
+{
+    public function __construct(
+        private readonly HitCounterService $hitCounter,
+        private readonly EntityRepository $groupRepository,
+        private readonly EntityRepository $redirectRepository,
+        private readonly EntityRepository $regexRuleRepository,
+        private readonly EntityRepository $successorRepository,
+    ) {
+        parent::__construct();
+    }
+
+    protected function configure(): void
+    {
+        $this->addOption('reset', null, InputOption::VALUE_NONE, 'Reset all hit counters');
+        $this->addOption('type', null, InputOption::VALUE_REQUIRED, 'Filter by type: group, redirect, regex_rule, successor_redirect');
+        $this->addOption('min', null, InputOption::VALUE_REQUIRED, 'Minimum hits to display', '0');
+    }
+
+    protected function execute(InputInterface $input, OutputInterface $output): int
+    {
+        CliLogger::setCliStyle($input, $output);
+        CliLogger::title('Redirect Rule Hit Statistics');
+
+        if (!$this->hitCounter->isAvailable()) {
+            CliLogger::warning('Redis hit counting is disabled or unavailable.');
+            return Command::FAILURE;
+        }
+
+        if ($input->getOption('reset')) {
+            $type = $input->getOption('type');
+            $this->hitCounter->resetAll($type);
+            $label = $type ? "all '{$type}' counters" : 'all counters';
+            CliLogger::success("Reset {$label}.");
+            return Command::SUCCESS;
+        }
+
+        $minHits = (int) $input->getOption('min');
+        $typeFilter = $input->getOption('type');
+        $context = Context::createDefaultContext();
+
+        $sections = [];
+
+        if ($typeFilter === null || $typeFilter === 'group') {
+            $sections[] = $this->buildGroupSection($context, $minHits);
+        }
+        if ($typeFilter === null || $typeFilter === 'regex_rule') {
+            $sections[] = $this->buildRegexSection($context, $minHits);
+        }
+        if ($typeFilter === null || $typeFilter === 'successor_redirect') {
+            $sections[] = $this->buildSuccessorSection($context, $minHits);
+        }
+
+        $sections = \array_filter($sections);
+
+        if (\count($sections) === 0) {
+            CliLogger::info('No rules with hits found.');
+        } else {
+            foreach ($sections as $section) {
+                CliLogger::writeln($section);
+            }
+        }
+
+        return Command::SUCCESS;
+    }
+
+    private function buildGroupSection(Context $context, int $minHits): ?string
+    {
+        $groups = $this->groupRepository->search(new Criteria(), $context)->getElements();
+        $type = 'group';
+        $lines = [];
+
+        foreach ($groups as $group) {
+            $hits = $this->hitCounter->get($type, $group->getId());
+            if ($hits >= $minHits) {
+                $lines[] = \sprintf('  [GROUP] %s (ID: %s) — %d hits', $group->getName(), $group->getId(), $hits);
+            }
+        }
+
+        if (\count($lines) === 0) {
+            return null;
+        }
+
+        return "--- Redirect Groups ---\n" . \implode("\n", $lines);
+    }
+
+    private function buildRegexSection(Context $context, int $minHits): ?string
+    {
+        $rules = $this->regexRuleRepository->search(new Criteria(), $context)->getElements();
+        $type = 'regex_rule';
+        $lines = [];
+
+        foreach ($rules as $rule) {
+            $hits = $this->hitCounter->get($type, $rule->getId());
+            if ($hits >= $minHits) {
+                $lines[] = \sprintf('  [REGEX] %s (ID: %s) — %d hits', $rule->getName(), $rule->getId(), $hits);
+            }
+        }
+
+        if (\count($lines) === 0) {
+            return null;
+        }
+
+        return "--- Regex Rules ---\n" . \implode("\n", $lines);
+    }
+
+    private function buildSuccessorSection(Context $context, int $minHits): ?string
+    {
+        $successors = $this->successorRepository->search(new Criteria(), $context)->getElements();
+        $type = 'successor_redirect';
+        $lines = [];
+
+        foreach ($successors as $successor) {
+            $hits = $this->hitCounter->get($type, $successor->getId());
+            if ($hits >= $minHits) {
+                $lines[] = \sprintf('  [SUCCESSOR] %s (ID: %s) — %d hits', $successor->getName(), $successor->getId(), $hits);
+            }
+        }
+
+        if (\count($lines) === 0) {
+            return null;
+        }
+
+        return "--- Successor Redirects ---\n" . \implode("\n", $lines);
+    }
+}
+```
+
+---
+
 #### [MODIFY] `src/Resources/config/services.xml`
 
 Replace the entire file:
@@ -1210,6 +1523,13 @@ Replace the entire file:
             <tag name="shopware.entity.definition" entity="tdr_successor_redirect"/>
         </service>
 
+        <!-- Redis Hit Counting -->
+        <service id="Topdata\TopdataRedirectSW6\Service\HitCounterService">
+            <argument type="service" id="Shopware\Core\Framework\Adapter\Cache\Redis\RedisConnection" on-invalid="null"/>
+            <argument type="service" id="logger"/>
+            <argument>%TopdataRedirectSW6.config.enableRedisHitCounting%</argument>
+        </service>
+
         <!-- Core Decorator -->
         <service id="Topdata\TopdataRedirectSW6\Decorator\CanonicalRedirectServiceDecorator"
                  decorates="Shopware\Core\Framework\Routing\CanonicalRedirectService">
@@ -1222,6 +1542,7 @@ Replace the entire file:
             <argument type="service" id="tdr_regex_rule.repository"/>
             <argument type="service" id="tdr_successor_redirect.repository"/>
             <argument type="service" id="seo_url.repository"/>
+            <argument type="service" id="Topdata\TopdataRedirectSW6\Service\HitCounterService"/>
         </service>
 
         <!-- CLI Commands -->
@@ -1235,6 +1556,15 @@ Replace the entire file:
         <service id="Topdata\TopdataRedirectSW6\Command\ListRulesCommand">
             <argument type="service" id="tdr_redirect_group.repository"/>
             <argument type="service" id="tdr_regex_rule.repository"/>
+            <tag name="console.command"/>
+        </service>
+
+        <service id="Topdata\TopdataRedirectSW6\Command\HitStatsCommand">
+            <argument type="service" id="Topdata\TopdataRedirectSW6\Service\HitCounterService"/>
+            <argument type="service" id="tdr_redirect_group.repository"/>
+            <argument type="service" id="tdr_redirect.repository"/>
+            <argument type="service" id="tdr_regex_rule.repository"/>
+            <argument type="service" id="tdr_successor_redirect.repository"/>
             <tag name="console.command"/>
         </service>
 
@@ -1275,6 +1605,20 @@ Replace with meaningful configuration:
             <description>When enabled, URLs with uppercase letters are redirected to their lowercase version (301) if a matching SEO URL exists.</description>
             <description lang="de-DE">Wenn aktiviert, werden URLs mit Grossbuchstaben automatisch auf die Kleinbuchstaben-Version weitergeleitet (301), falls eine passende SEO-URL existiert.</description>
             <defaultValue>true</defaultValue>
+        </input-field>
+    </card>
+
+    <card>
+        <title>Redis Hit Counting</title>
+        <title lang="de-DE">Redis-Trefferzählung</title>
+
+        <input-field type="bool">
+            <name>enableRedisHitCounting</name>
+            <label>Enable Redis hit counting for redirect rules</label>
+            <label lang="de-DE">Redis-Trefferzählung für Weiterleitungsregeln aktivieren</label>
+            <description>When enabled, each matched rule increments a Redis counter (requires a configured Redis connection). View stats via 'bin/console topdata:redirect:hit-stats'.</description>
+            <description lang="de-DE">Wenn aktiviert, wird bei jeder getroffenen Regel ein Redis-Zähler erhöht (erfordert eine konfigurierte Redis-Verbindung). Statistiken anzeigen mit 'bin/console topdata:redirect:hit-stats'.</description>
+            <defaultValue>false</defaultValue>
         </input-field>
     </card>
 </config>
@@ -1325,6 +1669,7 @@ src/Resources/app/administration/src/
 - Each shows a sortable grid with priority column
 - Drag-and-drop to reorder priority (inline edit)
 - Add/delete actions
+- **Hit count column** (if Redis hit counting is enabled): shows the number of hits per rule, fetched via the HitCounterService API
 
 **Group detail page:**
 - Group metadata (name, priority, default HTTP code, query params handling, sales channel)
@@ -1571,6 +1916,13 @@ Create `tests/TestBootstrap.php` and `tests/Decorator/CanonicalRedirectServiceDe
 5. **Fallback test**: When no rule matches, the inner service is called
 6. **Invalid regex test**: Bad regex patterns are silently skipped
 
+Also create `tests/Service/HitCounterServiceTest.php` with:
+
+7. **Hit increment test**: Calling `hit()` increments Redis counter by 1
+8. **Get/GetAll test**: Retrieve counters for specific entities or types
+9. **Reset test**: Reset single or all counters
+10. **Graceful degradation test**: Counter no-ops when Redis is unavailable or feature is disabled
+
 #### [MODIFY] `README.md`
 
 Replace with comprehensive documentation covering:
@@ -1579,6 +1931,7 @@ Replace with comprehensive documentation covering:
 - Managing Redirect Groups
 - Managing Regex Rules
 - Pipeline ordering (drag-and-drop)
+- Redis hit counting (enabling, viewing stats via CLI)
 - CLI commands reference
 - Importing from ScopPlatformRedirecter
 - Migration guide from old plugin
@@ -1652,5 +2005,11 @@ After implementation, verify with:
 7. **CLI**: `bin/console topdata:redirect:list`
 8. **Import**: `bin/console topdata:redirect:import`
 9. **Admin UI**: Verify drag-and-drop reordering, CRUD operations
-10. **PHPStan**: `composer phpstan` (should pass at level max)
-11. **Tests**: `composer test:unit`
+10. **Redis hit counting**:
+    - Enable `enableRedisHitCounting` in plugin config and configure a Redis connection in Shopware
+    - Hit a few redirect URLs, then run `bin/console topdata:redirect:hit-stats`
+    - Verify counters are incremented correctly
+    - Test `--reset` and `--type` filters
+    - Disable the config option and verify the feature degrades gracefully (no errors, no-ops)
+11. **PHPStan**: `composer phpstan` (should pass at level max)
+12. **Tests**: `composer test:unit`
