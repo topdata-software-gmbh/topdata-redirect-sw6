@@ -2,7 +2,7 @@
 filename: "_ai/backlog/active/260701_1700__IMPLEMENTATION_PLAN__new-plugin-rebuild.md"
 title: "Phase 2: New Topdata Redirect SW6 Plugin — Complete Rebuild"
 createdAt: 2026-07-01 17:00
-updatedAt: 2026-07-01 17:30
+updatedAt: 2026-07-02 01:09
 status: draft
 priority: critical
 tags: [rebuild, redirect, groups, regex, import, admin-ui, redis, hit-counting]
@@ -10,41 +10,39 @@ estimatedComplexity: complex
 documentType: IMPLEMENTATION_PLAN
 ---
 
-# Phase 2: New Topdata Redirect SW6 Plugin — Complete Rebuild
+# Topdata Redirect SW6 Plugin
 
 ## Problem
 
 The legacy `ScopPlatformRedirecter` plugin (scope01 GmbH) has several architectural limitations:
 
-1. **Flat redirect list** — all redirects are at the same level with no grouping or ordering concept
-2. **No priority pipeline** — exact-match redirects and regex fallback cannot be interleaved
-3. **No extensibility** — adding new redirect types (e.g., successor products) requires schema changes
-4. **Cumbersome import/export** — relies on Shopware's generic import/export profiles
-5. **No drag-and-drop ordering** in the admin UI
+1. **Flat redirect list** — all redirects are at the same level with no grouping or ordering concept.
+2. **No priority pipeline** — exact-match redirects and regex fallback cannot be interleaved.
+3. **No extensibility** — adding new redirect types (e.g., successor products) requires schema changes.
+4. **Cumbersome import/export** — relies on Shopware's generic import/export profiles.
+5. **No drag-and-drop ordering** in the admin UI.
 
-The Phase 1 hotfix (regex fallback via config.xml) is running in production. Now we must replace the entire plugin with a clean, extensible architecture.
 
 ## Solution
 
-A new Shopware 6.7 plugin (`TopdataRedirectSW6`) with a four-entity data model:
+A new Shopware 6.7 plugin (`TopdataRedirectSW6`) with a clean, domain-driven "Matcher" pipeline consisting of three primary peer entities:
 
 ```
-RedirectGroup (priority=N)     RegexRule (priority=N)     SuccessorRedirect (priority=N)
-    └── Redirect (exact)            (standalone)               (old product → new product)
+RedirectMatcherPathMap (priority=N)   RedirectMatcherRegex (priority=N)   RedirectMatcherProductSuccessor (priority=N)
+    └── PathMapEntry (exact)               (standalone regex pattern)         (old product -> new product lookup)
 ```
 
-- **RedirectGroup**: A priority-ordered container for exact-match redirects.
-- **Redirect**: An individual exact sourceUrl → targetUrl mapping, belonging to a group.
-- **RegexRule**: A standalone regex-based redirect rule — peer of RedirectGroup at the same priority level.
-- **SuccessorRedirect**: Maps an old product number to a new product. When matched, dynamically resolves the new product's SEO URL and redirects there.
+- **RedirectMatcherPathMap**: A priority-ordered container for literal mapping rules.
+- **RedirectMatcherPathMapEntry**: An individual exact `sourcePath` $\rightarrow$ `targetPath` mapping row belonging to a Path Map.
+- **RedirectMatcherRegex**: A standalone regex-based redirect rule — peer of `RedirectMatcherPathMap` at the same priority level.
+- **RedirectMatcherProductSuccessor**: Maps an old product number to a new product. When matched, dynamically resolves the successor product's SEO URL and redirects there.
 
-The **unified pipeline** merges RedirectGroups and RegexRules sorted by priority, then iterates to find the first match.
+The **unified pipeline** merges the Path Maps, Regex rules, and Product Successors, sorts them all by priority, and evaluates them sequentially until the first match is found.
 
-The plugin decorates `Shopware\Core\Framework\Routing\CanonicalRedirectService` (same integration point as the old plugin) and includes:
-- Full admin UI (Vue.js) with drag-and-drop reordering
-- CLI commands for import/export and management
-- Migration path from the old `ScopPlatformRedirecter` plugin
-- Optional Redis-based rule hit counting with a dedicated CLI stats command
+The plugin decorates `Shopware\Core\Framework\Routing\CanonicalRedirectService` (the same integration point as the old plugin) and includes:
+- Full admin UI (Vue.js) with drag-and-drop reordering.
+- CLI commands for import/export and management.
+- A migration path from the old `ScopPlatformRedirecter` plugin.
 
 ## Project Environment
 
@@ -65,22 +63,22 @@ The plugin decorates `Shopware\Core\Framework\Routing\CanonicalRedirectService` 
 │                                                             │
 │  getRedirect(Request):                                       │
 │    1. Exclude admin/api/widgets paths                        │
-│    2. Fetch all enabled RedirectGroups (with Redirects)     │
-│    3. Fetch all enabled RegexRules                          │
-│    4. Fetch all enabled SuccessorRedirects                  │
+│    2. Fetch all enabled RedirectMatcherPathMaps             │
+│    3. Fetch all enabled RedirectMatcherRegexes               │
+│    4. Fetch all enabled RedirectMatcherProductSuccessors     │
 │    5. Merge by priority ASC                                  │
 │    6. Iterate pipeline:                                      │
-│       - Group → check each Redirect (exact URL match)       │
-│       - Regex → preg_match + preg_replace                   │
+│       - PathMap   → check each Entry (exact path match)     │
+│       - Regex     → preg_match + preg_replace               │
 │       - Successor → extract product number → resolve SEO    │
 │    7. First match → RedirectResponse                         │
 │    8. No match → parent::getRedirect() (SW6 default)        │
 └─────────────────────────────────────────────────────────────┘
 
 Tables:
-  tdr_redirect_group       ← 1:N →  tdr_redirect
-  tdr_regex_rule                     (standalone, same level as group)
-  tdr_successor_redirect             (standalone, same level as group)
+  tdr_redirect_matcher_path_map  ← 1:N →  tdr_redirect_matcher_path_map_entry
+  tdr_redirect_matcher_regex              (standalone, same level as map)
+  tdr_redirect_matcher_product_successor  (standalone, same level as map)
 ```
 
 ---
@@ -93,24 +91,28 @@ Tables:
 
 | # | File | Purpose |
 |---|------|---------|
-| 1 | `src/Migration/Migration1748764800CreateRedirectGroup.php` | Create `tdr_redirect_group` table |
-| 2 | `src/Migration/Migration1748764801CreateRedirect.php` | Create `tdr_redirect` table |
-| 3 | `src/Migration/Migration1748764802CreateRegexRule.php` | Create `tdr_regex_rule` table |
-| 4 | `src/Entity/RedirectGroup/RedirectGroupEntity.php` | Entity class |
-| 5 | `src/Entity/RedirectGroup/RedirectGroupDefinition.php` | Entity definition |
-| 6 | `src/Entity/RedirectGroup/RedirectGroupCollection.php` | Collection class |
-| 7 | `src/Entity/Redirect/RedirectEntity.php` | Entity class |
-| 8 | `src/Entity/Redirect/RedirectDefinition.php` | Entity definition |
-| 9 | `src/Entity/Redirect/RedirectCollection.php` | Collection class |
-| 10 | `src/Entity/RegexRule/RegexRuleEntity.php` | Entity class |
-| 11 | `src/Entity/RegexRule/RegexRuleDefinition.php` | Entity definition |
-| 12 | `src/Entity/RegexRule/RegexRuleCollection.php` | Collection class |
-| 13 | `src/Resources/config/services.xml` | [MODIFY] Register entity definitions + decorator |
-| 14 | `src/TopdataRedirectSW6.php` | [MODIFY] Plugin lifecycle (install, uninstall) |
+| 1 | `src/Migration/Migration1748764800CreateRedirectMatcherPathMap.php` | Create `tdr_redirect_matcher_path_map` table |
+| 2 | `src/Migration/Migration1748764801CreateRedirectMatcherPathMapEntry.php` | Create `tdr_redirect_matcher_path_map_entry` table |
+| 3 | `src/Migration/Migration1748764802CreateRedirectMatcherRegex.php` | Create `tdr_redirect_matcher_regex` table |
+| 4 | `src/Migration/Migration1748764803CreateRedirectMatcherProductSuccessor.php` | Create `tdr_redirect_matcher_product_successor` table |
+| 5 | `src/Entity/RedirectMatcherPathMap/RedirectMatcherPathMapEntity.php` | Entity class |
+| 6 | `src/Entity/RedirectMatcherPathMap/RedirectMatcherPathMapDefinition.php` | Entity definition |
+| 7 | `src/Entity/RedirectMatcherPathMap/RedirectMatcherPathMapCollection.php` | Collection class |
+| 8 | `src/Entity/RedirectMatcherPathMapEntry/RedirectMatcherPathMapEntryEntity.php` | Entity class |
+| 9 | `src/Entity/RedirectMatcherPathMapEntry/RedirectMatcherPathMapEntryDefinition.php` | Entity definition |
+| 10 | `src/Entity/RedirectMatcherPathMapEntry/RedirectMatcherPathMapEntryCollection.php` | Collection class |
+| 11 | `src/Entity/RedirectMatcherRegex/RedirectMatcherRegexEntity.php` | Entity class |
+| 12 | `src/Entity/RedirectMatcherRegex/RedirectMatcherRegexDefinition.php` | Entity definition |
+| 13 | `src/Entity/RedirectMatcherRegex/RedirectMatcherRegexCollection.php` | Collection class |
+| 14 | `src/Entity/RedirectMatcherProductSuccessor/RedirectMatcherProductSuccessorEntity.php` | Entity class |
+| 15 | `src/Entity/RedirectMatcherProductSuccessor/RedirectMatcherProductSuccessorDefinition.php` | Entity definition |
+| 16 | `src/Entity/RedirectMatcherProductSuccessor/RedirectMatcherProductSuccessorCollection.php` | Collection class |
+| 17 | `src/Resources/config/services.xml` | [MODIFY] Register entity definitions + decorator |
+| 18 | `src/TopdataRedirectSW6.php` | [MODIFY] Plugin lifecycle (install, uninstall) |
 
 ---
 
-#### [NEW FILE] `src/Migration/Migration1748764800CreateRedirectGroup.php`
+#### [NEW FILE] `src/Migration/Migration1748764800CreateRedirectMatcherPathMap.php`
 
 ```php
 <?php declare(strict_types=1);
@@ -120,7 +122,7 @@ namespace Topdata\TopdataRedirectSW6\Migration;
 use Doctrine\DBAL\Connection;
 use Shopware\Core\Framework\Migration\MigrationStep;
 
-class Migration1748764800CreateRedirectGroup extends MigrationStep
+class Migration1748764800CreateRedirectMatcherPathMap extends MigrationStep
 {
     public function getCreationTimestamp(): int
     {
@@ -130,7 +132,7 @@ class Migration1748764800CreateRedirectGroup extends MigrationStep
     public function update(Connection $connection): void
     {
         $sql = <<<SQL
-        CREATE TABLE IF NOT EXISTS `tdr_redirect_group` (
+        CREATE TABLE IF NOT EXISTS `tdr_redirect_matcher_path_map` (
             `id` BINARY(16) NOT NULL,
             `name` VARCHAR(255) NOT NULL,
             `priority` INT NOT NULL DEFAULT 0,
@@ -143,7 +145,7 @@ class Migration1748764800CreateRedirectGroup extends MigrationStep
             PRIMARY KEY (`id`),
             KEY `idx_priority` (`priority`),
             KEY `idx_enabled` (`enabled`),
-            CONSTRAINT `fk_group_sales_channel` FOREIGN KEY (`sales_channel_id`)
+            CONSTRAINT `fk_path_map_sales_channel` FOREIGN KEY (`sales_channel_id`)
                 REFERENCES `sales_channel` (`id`) ON DELETE SET NULL ON UPDATE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 SQL;
@@ -158,7 +160,7 @@ SQL;
 
 ---
 
-#### [NEW FILE] `src/Migration/Migration1748764801CreateRedirect.php`
+#### [NEW FILE] `src/Migration/Migration1748764801CreateRedirectMatcherPathMapEntry.php`
 
 ```php
 <?php declare(strict_types=1);
@@ -168,7 +170,7 @@ namespace Topdata\TopdataRedirectSW6\Migration;
 use Doctrine\DBAL\Connection;
 use Shopware\Core\Framework\Migration\MigrationStep;
 
-class Migration1748764801CreateRedirect extends MigrationStep
+class Migration1748764801CreateRedirectMatcherPathMapEntry extends MigrationStep
 {
     public function getCreationTimestamp(): int
     {
@@ -178,20 +180,20 @@ class Migration1748764801CreateRedirect extends MigrationStep
     public function update(Connection $connection): void
     {
         $sql = <<<SQL
-        CREATE TABLE IF NOT EXISTS `tdr_redirect` (
+        CREATE TABLE IF NOT EXISTS `tdr_redirect_matcher_path_map_entry` (
             `id` BINARY(16) NOT NULL,
-            `group_id` BINARY(16) NOT NULL,
-            `source_url` VARCHAR(1000) NOT NULL,
-            `target_url` VARCHAR(1000) DEFAULT NULL,
-            `http_code` INT(3) DEFAULT NULL COMMENT 'Overrides group default_http_code if set',
+            `path_map_id` BINARY(16) NOT NULL,
+            `source_path` VARCHAR(1000) NOT NULL,
+            `target_path` VARCHAR(1000) DEFAULT NULL,
+            `http_code` INT(3) DEFAULT NULL COMMENT 'Overrides map default_http_code if set',
             `enabled` TINYINT(1) NOT NULL DEFAULT 1,
             `created_at` DATETIME(3) NOT NULL,
             `updated_at` DATETIME(3) DEFAULT NULL,
             PRIMARY KEY (`id`),
-            KEY `idx_group_id` (`group_id`),
+            KEY `idx_path_map_id` (`path_map_id`),
             KEY `idx_enabled` (`enabled`),
-            CONSTRAINT `fk_redirect_group` FOREIGN KEY (`group_id`)
-                REFERENCES `tdr_redirect_group` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+            CONSTRAINT `fk_path_map_entry_parent` FOREIGN KEY (`path_map_id`)
+                REFERENCES `tdr_redirect_matcher_path_map` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 SQL;
         $connection->executeStatement($sql);
@@ -205,7 +207,7 @@ SQL;
 
 ---
 
-#### [NEW FILE] `src/Migration/Migration1748764802CreateRegexRule.php`
+#### [NEW FILE] `src/Migration/Migration1748764802CreateRedirectMatcherRegex.php`
 
 ```php
 <?php declare(strict_types=1);
@@ -215,7 +217,7 @@ namespace Topdata\TopdataRedirectSW6\Migration;
 use Doctrine\DBAL\Connection;
 use Shopware\Core\Framework\Migration\MigrationStep;
 
-class Migration1748764802CreateRegexRule extends MigrationStep
+class Migration1748764802CreateRedirectMatcherRegex extends MigrationStep
 {
     public function getCreationTimestamp(): int
     {
@@ -225,13 +227,13 @@ class Migration1748764802CreateRegexRule extends MigrationStep
     public function update(Connection $connection): void
     {
         $sql = <<<SQL
-        CREATE TABLE IF NOT EXISTS `tdr_regex_rule` (
+        CREATE TABLE IF NOT EXISTS `tdr_redirect_matcher_regex` (
             `id` BINARY(16) NOT NULL,
             `name` VARCHAR(255) NOT NULL,
             `regex` VARCHAR(2000) NOT NULL,
             `replacement` VARCHAR(2000) NOT NULL,
             `http_code` INT(3) NOT NULL DEFAULT 301,
-            `priority` INT NOT NULL DEFAULT 0 COMMENT 'Same level as group.priority in pipeline',
+            `priority` INT NOT NULL DEFAULT 0 COMMENT 'Evaluated alongside path map priorities',
             `query_params_handling` INT(1) NOT NULL DEFAULT 0 COMMENT '0=consider, 1=ignore, 2=transfer',
             `enabled` TINYINT(1) NOT NULL DEFAULT 1,
             `sales_channel_id` BINARY(16) DEFAULT NULL,
@@ -255,19 +257,69 @@ SQL;
 
 ---
 
-#### [NEW FILE] `src/Entity/RedirectGroup/RedirectGroupEntity.php`
+#### [NEW FILE] `src/Migration/Migration1748764803CreateRedirectMatcherProductSuccessor.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\RedirectGroup;
+namespace Topdata\TopdataRedirectSW6\Migration;
+
+use Doctrine\DBAL\Connection;
+use Shopware\Core\Framework\Migration\MigrationStep;
+
+class Migration1748764803CreateRedirectMatcherProductSuccessor extends MigrationStep
+{
+    public function getCreationTimestamp(): int
+    {
+        return 1748764803;
+    }
+
+    public function update(Connection $connection): void
+    {
+        $sql = <<<SQL
+        CREATE TABLE IF NOT EXISTS `tdr_redirect_matcher_product_successor` (
+            `id` BINARY(16) NOT NULL,
+            `name` VARCHAR(255) NOT NULL,
+            `old_product_number` VARCHAR(255) NOT NULL COMMENT 'The legacy product number',
+            `new_product_id` BINARY(16) NOT NULL COMMENT 'FK to active successor product',
+            `regex` VARCHAR(500) DEFAULT NULL COMMENT 'Optional regex pattern to extract product number from path',
+            `source_path` VARCHAR(1000) DEFAULT NULL COMMENT 'Optional exact path mapping trigger',
+            `http_code` INT(3) NOT NULL DEFAULT 301,
+            `priority` INT NOT NULL DEFAULT 0,
+            `enabled` TINYINT(1) NOT NULL DEFAULT 1,
+            `created_at` DATETIME(3) NOT NULL,
+            `updated_at` DATETIME(3) DEFAULT NULL,
+            PRIMARY KEY (`id`),
+            KEY `idx_priority` (`priority`),
+            KEY `idx_old_product` (`old_product_number`),
+            CONSTRAINT `fk_successor_product` FOREIGN KEY (`new_product_id`)
+                REFERENCES `product` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+SQL;
+        $connection->executeStatement($sql);
+    }
+
+    public function updateDestructive(Connection $connection): void
+    {
+    }
+}
+```
+
+---
+
+#### [NEW FILE] `src/Entity/RedirectMatcherPathMap/RedirectMatcherPathMapEntity.php`
+
+```php
+<?php declare(strict_types=1);
+
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMap;
 
 use Shopware\Core\Framework\DataAbstractionLayer\Entity;
 use Shopware\Core\Framework\DataAbstractionLayer\EntityIdTrait;
 use Shopware\Core\System\SalesChannel\SalesChannelEntity;
-use Topdata\TopdataRedirectSW6\Entity\Redirect\RedirectCollection;
+use Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMapEntry\RedirectMatcherPathMapEntryCollection;
 
-class RedirectGroupEntity extends Entity
+class RedirectMatcherPathMapEntity extends Entity
 {
     use EntityIdTrait;
 
@@ -278,7 +330,7 @@ class RedirectGroupEntity extends Entity
     protected bool $enabled = true;
     protected ?string $salesChannelId = null;
     protected ?SalesChannelEntity $salesChannel = null;
-    protected ?RedirectCollection $redirects = null;
+    protected ?RedirectMatcherPathMapEntryCollection $entries = null;
 
     public function getName(): string { return $this->name; }
     public function setName(string $name): void { $this->name = $name; }
@@ -301,19 +353,19 @@ class RedirectGroupEntity extends Entity
     public function getSalesChannel(): ?SalesChannelEntity { return $this->salesChannel; }
     public function setSalesChannel(?SalesChannelEntity $salesChannel): void { $this->salesChannel = $salesChannel; }
 
-    public function getRedirects(): ?RedirectCollection { return $this->redirects; }
-    public function setRedirects(?RedirectCollection $redirects): void { $this->redirects = $redirects; }
+    public function getEntries(): ?RedirectMatcherPathMapEntryCollection { return $this->entries; }
+    public function setEntries(?RedirectMatcherPathMapEntryCollection $entries): void { $this->entries = $entries; }
 }
 ```
 
 ---
 
-#### [NEW FILE] `src/Entity/RedirectGroup/RedirectGroupDefinition.php`
+#### [NEW FILE] `src/Entity/RedirectMatcherPathMap/RedirectMatcherPathMapDefinition.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\RedirectGroup;
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMap;
 
 use Shopware\Core\Framework\DataAbstractionLayer\EntityDefinition;
 use Shopware\Core\Framework\DataAbstractionLayer\Field\BoolField;
@@ -328,11 +380,11 @@ use Shopware\Core\Framework\DataAbstractionLayer\Field\OneToManyAssociationField
 use Shopware\Core\Framework\DataAbstractionLayer\Field\StringField;
 use Shopware\Core\Framework\DataAbstractionLayer\FieldCollection;
 use Shopware\Core\System\SalesChannel\SalesChannelDefinition;
-use Topdata\TopdataRedirectSW6\Entity\Redirect\RedirectDefinition;
+use Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMapEntry\RedirectMatcherPathMapEntryDefinition;
 
-class RedirectGroupDefinition extends EntityDefinition
+class RedirectMatcherPathMapDefinition extends EntityDefinition
 {
-    public const ENTITY_NAME = 'tdr_redirect_group';
+    public const ENTITY_NAME = 'tdr_redirect_matcher_path_map';
 
     public function getEntityName(): string
     {
@@ -341,12 +393,12 @@ class RedirectGroupDefinition extends EntityDefinition
 
     public function getCollectionClass(): string
     {
-        return RedirectGroupCollection::class;
+        return RedirectMatcherPathMapCollection::class;
     }
 
     public function getEntityClass(): string
     {
-        return RedirectGroupEntity::class;
+        return RedirectMatcherPathMapEntity::class;
     }
 
     protected function defineFields(): FieldCollection
@@ -364,7 +416,7 @@ class RedirectGroupDefinition extends EntityDefinition
                 ->addFlags(new ApiAware()),
             new ManyToOneAssociationField('salesChannel', 'sales_channel_id', SalesChannelDefinition::class, 'id', false),
 
-            new OneToManyAssociationField('redirects', RedirectDefinition::class, 'group_id', 'id'),
+            new OneToManyAssociationField('entries', RedirectMatcherPathMapEntryDefinition::class, 'path_map_id', 'id'),
         ]);
     }
 }
@@ -372,62 +424,62 @@ class RedirectGroupDefinition extends EntityDefinition
 
 ---
 
-#### [NEW FILE] `src/Entity/RedirectGroup/RedirectGroupCollection.php`
+#### [NEW FILE] `src/Entity/RedirectMatcherPathMap/RedirectMatcherPathMapCollection.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\RedirectGroup;
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMap;
 
 use Shopware\Core\Framework\DataAbstractionLayer\EntityCollection;
 
 /**
- * @method void add(RedirectGroupEntity $entity)
- * @method RedirectGroupEntity|null first()
- * @method RedirectGroupEntity|null last()
- * @method RedirectGroupEntity|null get(string $key)
+ * @method void add(RedirectMatcherPathMapEntity $entity)
+ * @method RedirectMatcherPathMapEntity|null first()
+ * @method RedirectMatcherPathMapEntity|null last()
+ * @method RedirectMatcherPathMapEntity|null get(string $key)
  */
-class RedirectGroupCollection extends EntityCollection
+class RedirectMatcherPathMapCollection extends EntityCollection
 {
     protected function getExpectedClass(): string
     {
-        return RedirectGroupEntity::class;
+        return RedirectMatcherPathMapEntity::class;
     }
 }
 ```
 
 ---
 
-#### [NEW FILE] `src/Entity/Redirect/RedirectEntity.php`
+#### [NEW FILE] `src/Entity/RedirectMatcherPathMapEntry/RedirectMatcherPathMapEntryEntity.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\Redirect;
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMapEntry;
 
 use Shopware\Core\Framework\DataAbstractionLayer\Entity;
 use Shopware\Core\Framework\DataAbstractionLayer\EntityIdTrait;
-use Topdata\TopdataRedirectSW6\Entity\RedirectGroup\RedirectGroupEntity;
+use Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMap\RedirectMatcherPathMapEntity;
 
-class RedirectEntity extends Entity
+class RedirectMatcherPathMapEntryEntity extends Entity
 {
     use EntityIdTrait;
 
-    protected string $groupId;
-    protected string $sourceUrl;
-    protected ?string $targetUrl = null;
+    protected string $pathMapId;
+    protected string $sourcePath;
+    protected ?string $targetPath = null;
     protected ?int $httpCode = null;
     protected bool $enabled = true;
-    protected ?RedirectGroupEntity $group = null;
+    protected ?RedirectMatcherPathMapEntity $pathMap = null;
 
-    public function getGroupId(): string { return $this->groupId; }
-    public function setGroupId(string $groupId): void { $this->groupId = $groupId; }
+    public function getPathMapId(): string { return $this->pathMapId; }
+    public function setPathMapId(string $pathMapId): void { $this->pathMapId = $pathMapId; }
 
-    public function getSourceUrl(): string { return $this->sourceUrl; }
-    public function setSourceUrl(string $sourceUrl): void { $this->sourceUrl = $sourceUrl; }
+    public function getSourcePath(): string { return $this->sourcePath; }
+    public function setSourcePath(string $sourcePath): void { $this->sourcePath = $sourcePath; }
 
-    public function getTargetUrl(): ?string { return $this->targetUrl; }
-    public function setTargetUrl(?string $targetUrl): void { $this->targetUrl = $targetUrl; }
+    public function getTargetPath(): ?string { return $this->targetPath; }
+    public function setTargetPath(?string $targetPath): void { $this->targetPath = $targetPath; }
 
     public function getHttpCode(): ?int { return $this->httpCode; }
     public function setHttpCode(?int $httpCode): void { $this->httpCode = $httpCode; }
@@ -435,19 +487,19 @@ class RedirectEntity extends Entity
     public function isEnabled(): bool { return $this->enabled; }
     public function setEnabled(bool $enabled): void { $this->enabled = $enabled; }
 
-    public function getGroup(): ?RedirectGroupEntity { return $this->group; }
-    public function setGroup(?RedirectGroupEntity $group): void { $this->group = $group; }
+    public function getPathMap(): ?RedirectMatcherPathMapEntity { return $this->pathMap; }
+    public function setPathMap(?RedirectMatcherPathMapEntity $pathMap): void { $this->pathMap = $pathMap; }
 }
 ```
 
 ---
 
-#### [NEW FILE] `src/Entity/Redirect/RedirectDefinition.php`
+#### [NEW FILE] `src/Entity/RedirectMatcherPathMapEntry/RedirectMatcherPathMapEntryDefinition.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\Redirect;
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMapEntry;
 
 use Shopware\Core\Framework\DataAbstractionLayer\EntityDefinition;
 use Shopware\Core\Framework\DataAbstractionLayer\Field\BoolField;
@@ -459,11 +511,11 @@ use Shopware\Core\Framework\DataAbstractionLayer\Field\IntField;
 use Shopware\Core\Framework\DataAbstractionLayer\Field\ManyToOneAssociationField;
 use Shopware\Core\Framework\DataAbstractionLayer\Field\StringField;
 use Shopware\Core\Framework\DataAbstractionLayer\FieldCollection;
-use Topdata\TopdataRedirectSW6\Entity\RedirectGroup\RedirectGroupDefinition;
+use Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMap\RedirectMatcherPathMapDefinition;
 
-class RedirectDefinition extends EntityDefinition
+class RedirectMatcherPathMapEntryDefinition extends EntityDefinition
 {
-    public const ENTITY_NAME = 'tdr_redirect';
+    public const ENTITY_NAME = 'tdr_redirect_matcher_path_map_entry';
 
     public function getEntityName(): string
     {
@@ -472,12 +524,12 @@ class RedirectDefinition extends EntityDefinition
 
     public function getCollectionClass(): string
     {
-        return RedirectCollection::class;
+        return RedirectMatcherPathMapEntryCollection::class;
     }
 
     public function getEntityClass(): string
     {
-        return RedirectEntity::class;
+        return RedirectMatcherPathMapEntryEntity::class;
     }
 
     protected function defineFields(): FieldCollection
@@ -485,12 +537,12 @@ class RedirectDefinition extends EntityDefinition
         return new FieldCollection([
             (new IdField('id', 'id'))->addFlags(new PrimaryKey(), new Required()),
 
-            (new FkField('group_id', 'groupId', RedirectGroupDefinition::class))
+            (new FkField('path_map_id', 'pathMapId', RedirectMatcherPathMapDefinition::class))
                 ->addFlags(new Required()),
-            new ManyToOneAssociationField('group', 'group_id', RedirectGroupDefinition::class, 'id', false),
+            new ManyToOneAssociationField('pathMap', 'path_map_id', RedirectMatcherPathMapDefinition::class, 'id', false),
 
-            (new StringField('source_url', 'sourceUrl'))->addFlags(new Required()),
-            new StringField('target_url', 'targetUrl'),
+            (new StringField('source_path', 'sourcePath'))->addFlags(new Required()),
+            new StringField('target_path', 'targetPath'),
             new IntField('http_code', 'httpCode'),
             new BoolField('enabled', 'enabled'),
         ]);
@@ -500,43 +552,43 @@ class RedirectDefinition extends EntityDefinition
 
 ---
 
-#### [NEW FILE] `src/Entity/Redirect/RedirectCollection.php`
+#### [NEW FILE] `src/Entity/RedirectMatcherPathMapEntry/RedirectMatcherPathMapEntryCollection.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\Redirect;
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMapEntry;
 
 use Shopware\Core\Framework\DataAbstractionLayer\EntityCollection;
 
 /**
- * @method void add(RedirectEntity $entity)
- * @method RedirectEntity|null first()
- * @method RedirectEntity|null last()
+ * @method void add(RedirectMatcherPathMapEntryEntity $entity)
+ * @method RedirectMatcherPathMapEntryEntity|null first()
+ * @method RedirectMatcherPathMapEntryEntity|null last()
  */
-class RedirectCollection extends EntityCollection
+class RedirectMatcherPathMapEntryCollection extends EntityCollection
 {
     protected function getExpectedClass(): string
     {
-        return RedirectEntity::class;
+        return RedirectMatcherPathMapEntryEntity::class;
     }
 }
 ```
 
 ---
 
-#### [NEW FILE] `src/Entity/RegexRule/RegexRuleEntity.php`
+#### [NEW FILE] `src/Entity/RedirectMatcherRegex/RedirectMatcherRegexEntity.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\RegexRule;
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherRegex;
 
 use Shopware\Core\Framework\DataAbstractionLayer\Entity;
 use Shopware\Core\Framework\DataAbstractionLayer\EntityIdTrait;
 use Shopware\Core\System\SalesChannel\SalesChannelEntity;
 
-class RegexRuleEntity extends Entity
+class RedirectMatcherRegexEntity extends Entity
 {
     use EntityIdTrait;
 
@@ -581,12 +633,12 @@ class RegexRuleEntity extends Entity
 
 ---
 
-#### [NEW FILE] `src/Entity/RegexRule/RegexRuleDefinition.php`
+#### [NEW FILE] `src/Entity/RedirectMatcherRegex/RedirectMatcherRegexDefinition.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\RegexRule;
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherRegex;
 
 use Shopware\Core\Framework\DataAbstractionLayer\EntityDefinition;
 use Shopware\Core\Framework\DataAbstractionLayer\Field\BoolField;
@@ -601,9 +653,9 @@ use Shopware\Core\Framework\DataAbstractionLayer\Field\StringField;
 use Shopware\Core\Framework\DataAbstractionLayer\FieldCollection;
 use Shopware\Core\System\SalesChannel\SalesChannelDefinition;
 
-class RegexRuleDefinition extends EntityDefinition
+class RedirectMatcherRegexDefinition extends EntityDefinition
 {
-    public const ENTITY_NAME = 'tdr_regex_rule';
+    public const ENTITY_NAME = 'tdr_redirect_matcher_regex';
 
     public function getEntityName(): string
     {
@@ -612,12 +664,12 @@ class RegexRuleDefinition extends EntityDefinition
 
     public function getCollectionClass(): string
     {
-        return RegexRuleCollection::class;
+        return RedirectMatcherRegexCollection::class;
     }
 
     public function getEntityClass(): string
     {
-        return RegexRuleEntity::class;
+        return RedirectMatcherRegexEntity::class;
     }
 
     protected function defineFields(): FieldCollection
@@ -643,25 +695,165 @@ class RegexRuleDefinition extends EntityDefinition
 
 ---
 
-#### [NEW FILE] `src/Entity/RegexRule/RegexRuleCollection.php`
+#### [NEW FILE] `src/Entity/RedirectMatcherRegex/RedirectMatcherRegexCollection.php`
 
 ```php
 <?php declare(strict_types=1);
 
-namespace Topdata\TopdataRedirectSW6\Entity\RegexRule;
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherRegex;
 
 use Shopware\Core\Framework\DataAbstractionLayer\EntityCollection;
 
 /**
- * @method void add(RegexRuleEntity $entity)
- * @method RegexRuleEntity|null first()
- * @method RegexRuleEntity|null last()
+ * @method void add(RedirectMatcherRegexEntity $entity)
+ * @method RedirectMatcherRegexEntity|null first()
+ * @method RedirectMatcherRegexEntity|null last()
  */
-class RegexRuleCollection extends EntityCollection
+class RedirectMatcherRegexCollection extends EntityCollection
 {
     protected function getExpectedClass(): string
     {
-        return RegexRuleEntity::class;
+        return RedirectMatcherRegexEntity::class;
+    }
+}
+```
+
+---
+
+#### [NEW FILE] `src/Entity/RedirectMatcherProductSuccessor/RedirectMatcherProductSuccessorEntity.php`
+
+```php
+<?php declare(strict_types=1);
+
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherProductSuccessor;
+
+use Shopware\Core\Content\Product\ProductEntity;
+use Shopware\Core\Framework\DataAbstractionLayer\Entity;
+use Shopware\Core\Framework\DataAbstractionLayer\EntityIdTrait;
+
+class RedirectMatcherProductSuccessorEntity extends Entity
+{
+    use EntityIdTrait;
+
+    protected string $name;
+    protected string $oldProductNumber;
+    protected string $newProductId;
+    protected ?string $regex = null;
+    protected ?string $sourcePath = null;
+    protected int $httpCode = 301;
+    protected int $priority = 0;
+    protected bool $enabled = true;
+    protected ?ProductEntity $newProduct = null;
+
+    public function getName(): string { return $this->name; }
+    public function setName(string $name): void { $this->name = $name; }
+
+    public function getOldProductNumber(): string { return $this->oldProductNumber; }
+    public function setOldProductNumber(string $oldProductNumber): void { $this->oldProductNumber = $oldProductNumber; }
+
+    public function getNewProductId(): string { return $this->newProductId; }
+    public function setNewProductId(string $newProductId): void { $this->newProductId = $newProductId; }
+
+    public function getRegex(): ?string { return $this->regex; }
+    public function setRegex(?string $regex): void { $this->regex = $regex; }
+
+    public function getSourcePath(): ?string { return $this->sourcePath; }
+    public function setSourcePath(?string $sourcePath): void { $this->sourcePath = $sourcePath; }
+
+    public function getHttpCode(): int { return $this->httpCode; }
+    public function setHttpCode(int $httpCode): void { $this->httpCode = $httpCode; }
+
+    public function getPriority(): int { return $this->priority; }
+    public function setPriority(int $priority): void { $this->priority = $priority; }
+
+    public function isEnabled(): bool { return $this->enabled; }
+    public function setEnabled(bool $enabled): void { $this->enabled = $enabled; }
+
+    public function getNewProduct(): ?ProductEntity { return $this->newProduct; }
+    public function setNewProduct(?ProductEntity $newProduct): void { $this->newProduct = $newProduct; }
+}
+```
+
+---
+
+#### [NEW FILE] `src/Entity/RedirectMatcherProductSuccessor/RedirectMatcherProductSuccessorDefinition.php`
+
+```php
+<?php declare(strict_types=1);
+
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherProductSuccessor;
+
+use Shopware\Core\Content\Product\ProductDefinition;
+use Shopware\Core\Framework\DataAbstractionLayer\EntityDefinition;
+use Shopware\Core\Framework\DataAbstractionLayer\Field\BoolField;
+use Shopware\Core\Framework\DataAbstractionLayer\Field\FkField;
+use Shopware\Core\Framework\DataAbstractionLayer\Field\Flag\PrimaryKey;
+use Shopware\Core\Framework\DataAbstractionLayer\Field\Flag\Required;
+use Shopware\Core\Framework\DataAbstractionLayer\Field\IdField;
+use Shopware\Core\Framework\DataAbstractionLayer\Field\IntField;
+use Shopware\Core\Framework\DataAbstractionLayer\Field\ManyToOneAssociationField;
+use Shopware\Core\Framework\DataAbstractionLayer\Field\StringField;
+use Shopware\Core\Framework\DataAbstractionLayer\FieldCollection;
+
+class RedirectMatcherProductSuccessorDefinition extends EntityDefinition
+{
+    public const ENTITY_NAME = 'tdr_redirect_matcher_product_successor';
+
+    public function getEntityName(): string
+    {
+        return self::ENTITY_NAME;
+    }
+
+    public function getCollectionClass(): string
+    {
+        return RedirectMatcherProductSuccessorCollection::class;
+    }
+
+    public function getEntityClass(): string
+    {
+        return RedirectMatcherProductSuccessorEntity::class;
+    }
+
+    protected function defineFields(): FieldCollection
+    {
+        return new FieldCollection([
+            (new IdField('id', 'id'))->addFlags(new PrimaryKey(), new Required()),
+
+            (new StringField('name', 'name'))->addFlags(new Required()),
+            (new StringField('old_product_number', 'oldProductNumber'))->addFlags(new Required()),
+            (new FkField('new_product_id', 'newProductId', ProductDefinition::class))->addFlags(new Required()),
+            new ManyToOneAssociationField('newProduct', 'new_product_id', ProductDefinition::class, 'id', false),
+            new StringField('regex', 'regex'),
+            new StringField('source_path', 'sourcePath'),
+            (new IntField('http_code', 'httpCode'))->addFlags(new Required()),
+            (new IntField('priority', 'priority'))->addFlags(new Required()),
+            new BoolField('enabled', 'enabled'),
+        ]);
+    }
+}
+```
+
+---
+
+#### [NEW FILE] `src/Entity/RedirectMatcherProductSuccessor/RedirectMatcherProductSuccessorCollection.php`
+
+```php
+<?php declare(strict_types=1);
+
+namespace Topdata\TopdataRedirectSW6\Entity\RedirectMatcherProductSuccessor;
+
+use Shopware\Core\Framework\DataAbstractionLayer\EntityCollection;
+
+/**
+ * @method void add(RedirectMatcherProductSuccessorEntity $entity)
+ * @method RedirectMatcherProductSuccessorEntity|null first()
+ * @method RedirectMatcherProductSuccessorEntity|null last()
+ */
+class RedirectMatcherProductSuccessorCollection extends EntityCollection
+{
+    protected function getExpectedClass(): string
+    {
+        return RedirectMatcherProductSuccessorEntity::class;
     }
 }
 ```
@@ -692,217 +884,25 @@ class TopdataRedirectSW6 extends Plugin
         /** @var Connection $connection */
         $connection = $this->container->get(Connection::class);
 
-        $connection->executeStatement('DROP TABLE IF EXISTS `tdr_successor_redirect`');
-        $connection->executeStatement('DROP TABLE IF EXISTS `tdr_regex_rule`');
-        $connection->executeStatement('DROP TABLE IF EXISTS `tdr_redirect`');
-        $connection->executeStatement('DROP TABLE IF EXISTS `tdr_redirect_group`');
+        $connection->executeStatement('DROP TABLE IF EXISTS `tdr_redirect_matcher_product_successor`');
+        $connection->executeStatement('DROP TABLE IF EXISTS `tdr_redirect_matcher_regex`');
+        $connection->executeStatement('DROP TABLE IF EXISTS `tdr_redirect_matcher_path_map_entry`');
+        $connection->executeStatement('DROP TABLE IF EXISTS `tdr_redirect_matcher_path_map`');
     }
 }
 ```
 
 ---
 
-#### [NEW FILE] `src/Migration/Migration1748764803CreateSuccessorRedirect.php`
-
-```php
-<?php declare(strict_types=1);
-
-namespace Topdata\TopdataRedirectSW6\Migration;
-
-use Doctrine\DBAL\Connection;
-use Shopware\Core\Framework\Migration\MigrationStep;
-
-class Migration1748764803CreateSuccessorRedirect extends MigrationStep
-{
-    public function getCreationTimestamp(): int
-    {
-        return 1748764803;
-    }
-
-    public function update(Connection $connection): void
-    {
-        $sql = <<<SQL
-        CREATE TABLE IF NOT EXISTS `tdr_successor_redirect` (
-            `id` BINARY(16) NOT NULL,
-            `name` VARCHAR(255) NOT NULL,
-            `old_product_number` VARCHAR(255) NOT NULL COMMENT 'The old product number (e.g. ''1503'' or ''1503p'')',
-            `new_product_id` BINARY(16) NOT NULL COMMENT 'FK to product — the successor product',
-            `regex` VARCHAR(500) DEFAULT NULL COMMENT 'Optional regex to extract product number from URL. If null, source_url is matched literally.',
-            `source_url` VARCHAR(1000) DEFAULT NULL COMMENT 'Optional exact URL match. If set, only this URL triggers the successor lookup.',
-            `http_code` INT(3) NOT NULL DEFAULT 301,
-            `priority` INT NOT NULL DEFAULT 0,
-            `enabled` TINYINT(1) NOT NULL DEFAULT 1,
-            `created_at` DATETIME(3) NOT NULL,
-            `updated_at` DATETIME(3) DEFAULT NULL,
-            PRIMARY KEY (`id`),
-            KEY `idx_priority` (`priority`),
-            KEY `idx_old_product` (`old_product_number`),
-            CONSTRAINT `fk_successor_new_product` FOREIGN KEY (`new_product_id`)
-                REFERENCES `product` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-SQL;
-        $connection->executeStatement($sql);
-    }
-
-    public function updateDestructive(Connection $connection): void
-    {
-    }
-}
-```
-
----
-
-#### [NEW FILE] `src/Entity/SuccessorRedirect/SuccessorRedirectEntity.php`
-
-```php
-<?php declare(strict_types=1);
-
-namespace Topdata\TopdataRedirectSW6\Entity\SuccessorRedirect;
-
-use Shopware\Core\Content\Product\ProductEntity;
-use Shopware\Core\Framework\DataAbstractionLayer\Entity;
-use Shopware\Core\Framework\DataAbstractionLayer\EntityIdTrait;
-
-class SuccessorRedirectEntity extends Entity
-{
-    use EntityIdTrait;
-
-    protected string $name;
-    protected string $oldProductNumber;
-    protected string $newProductId;
-    protected ?string $regex = null;
-    protected ?string $sourceUrl = null;
-    protected int $httpCode = 301;
-    protected int $priority = 0;
-    protected bool $enabled = true;
-    protected ?ProductEntity $newProduct = null;
-
-    public function getName(): string { return $this->name; }
-    public function setName(string $name): void { $this->name = $name; }
-
-    public function getOldProductNumber(): string { return $this->oldProductNumber; }
-    public function setOldProductNumber(string $oldProductNumber): void { $this->oldProductNumber = $oldProductNumber; }
-
-    public function getNewProductId(): string { return $this->newProductId; }
-    public function setNewProductId(string $newProductId): void { $this->newProductId = $newProductId; }
-
-    public function getRegex(): ?string { return $this->regex; }
-    public function setRegex(?string $regex): void { $this->regex = $regex; }
-
-    public function getSourceUrl(): ?string { return $this->sourceUrl; }
-    public function setSourceUrl(?string $sourceUrl): void { $this->sourceUrl = $sourceUrl; }
-
-    public function getHttpCode(): int { return $this->httpCode; }
-    public function setHttpCode(int $httpCode): void { $this->httpCode = $httpCode; }
-
-    public function getPriority(): int { return $this->priority; }
-    public function setPriority(int $priority): void { $this->priority = $priority; }
-
-    public function isEnabled(): bool { return $this->enabled; }
-    public function setEnabled(bool $enabled): void { $this->enabled = $enabled; }
-
-    public function getNewProduct(): ?ProductEntity { return $this->newProduct; }
-    public function setNewProduct(?ProductEntity $newProduct): void { $this->newProduct = $newProduct; }
-}
-```
-
----
-
-#### [NEW FILE] `src/Entity/SuccessorRedirect/SuccessorRedirectDefinition.php`
-
-```php
-<?php declare(strict_types=1);
-
-namespace Topdata\TopdataRedirectSW6\Entity\SuccessorRedirect;
-
-use Shopware\Core\Content\Product\ProductDefinition;
-use Shopware\Core\Framework\DataAbstractionLayer\EntityDefinition;
-use Shopware\Core\Framework\DataAbstractionLayer\Field\BoolField;
-use Shopware\Core\Framework\DataAbstractionLayer\Field\FkField;
-use Shopware\Core\Framework\DataAbstractionLayer\Field\Flag\PrimaryKey;
-use Shopware\Core\Framework\DataAbstractionLayer\Field\Flag\Required;
-use Shopware\Core\Framework\DataAbstractionLayer\Field\IdField;
-use Shopware\Core\Framework\DataAbstractionLayer\Field\IntField;
-use Shopware\Core\Framework\DataAbstractionLayer\Field\ManyToOneAssociationField;
-use Shopware\Core\Framework\DataAbstractionLayer\Field\StringField;
-use Shopware\Core\Framework\DataAbstractionLayer\FieldCollection;
-
-class SuccessorRedirectDefinition extends EntityDefinition
-{
-    public const ENTITY_NAME = 'tdr_successor_redirect';
-
-    public function getEntityName(): string
-    {
-        return self::ENTITY_NAME;
-    }
-
-    public function getCollectionClass(): string
-    {
-        return SuccessorRedirectCollection::class;
-    }
-
-    public function getEntityClass(): string
-    {
-        return SuccessorRedirectEntity::class;
-    }
-
-    protected function defineFields(): FieldCollection
-    {
-        return new FieldCollection([
-            (new IdField('id', 'id'))->addFlags(new PrimaryKey(), new Required()),
-
-            (new StringField('name', 'name'))->addFlags(new Required()),
-            (new StringField('old_product_number', 'oldProductNumber'))->addFlags(new Required()),
-            (new FkField('new_product_id', 'newProductId', ProductDefinition::class))->addFlags(new Required()),
-            new ManyToOneAssociationField('newProduct', 'new_product_id', ProductDefinition::class, 'id', false),
-            new StringField('regex', 'regex'),
-            new StringField('source_url', 'sourceUrl'),
-            (new IntField('http_code', 'httpCode'))->addFlags(new Required()),
-            (new IntField('priority', 'priority'))->addFlags(new Required()),
-            new BoolField('enabled', 'enabled'),
-        ]);
-    }
-}
-```
-
----
-
-#### [NEW FILE] `src/Entity/SuccessorRedirect/SuccessorRedirectCollection.php`
-
-```php
-<?php declare(strict_types=1);
-
-namespace Topdata\TopdataRedirectSW6\Entity\SuccessorRedirect;
-
-use Shopware\Core\Framework\DataAbstractionLayer\EntityCollection;
-
-/**
- * @method void add(SuccessorRedirectEntity $entity)
- * @method SuccessorRedirectEntity|null first()
- * @method SuccessorRedirectEntity|null last()
- */
-class SuccessorRedirectCollection extends EntityCollection
-{
-    protected function getExpectedClass(): string
-    {
-        return SuccessorRedirectEntity::class;
-    }
-}
-```
-
----
-
-### Phase 2.2: Core Redirect Engine
+### Phase 2.2: Core Redirect Matcher Engine
 
 #### Files to create/modify:
 
 | # | File | Purpose |
 |---|------|---------|
-| 15 | `src/Decorator/CanonicalRedirectServiceDecorator.php` | [NEW] The unified pipeline decorator |
-| 16 | `src/Service/HitCounterService.php` | [NEW] Redis-backed rule hit counting service |
-| 17 | `src/Command/HitStatsCommand.php` | [NEW] CLI command to view/reset hit stats |
-| 18 | `src/Resources/config/services.xml` | [MODIFY] Register all services |
-| 19 | `src/Resources/config/config.xml` | [MODIFY] Plugin configuration |
+| 19 | `src/Decorator/CanonicalRedirectServiceDecorator.php` | [NEW] The unified pipeline decorator |
+| 20 | `src/Resources/config/services.xml` | [MODIFY] Register all services |
+| 21 | `src/Resources/config/config.xml` | [MODIFY] Plugin configuration |
 
 ---
 
@@ -924,49 +924,43 @@ use Shopware\Core\Framework\Routing\CanonicalRedirectService;
 use Shopware\Core\System\SystemConfig\SystemConfigService;
 use Symfony\Component\HttpFoundation\RedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
-use Topdata\TopdataRedirectSW6\Entity\RedirectGroup\RedirectGroupEntity;
-use Topdata\TopdataRedirectSW6\Entity\RegexRule\RegexRuleEntity;
-use Topdata\TopdataRedirectSW6\Entity\SuccessorRedirect\SuccessorRedirectEntity;
-use Topdata\TopdataRedirectSW6\Service\HitCounterService;
+use Symfony\Component\HttpFoundation\Response;
+use Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMap\RedirectMatcherPathMapEntity;
+use Topdata\TopdataRedirectSW6\Entity\RedirectMatcherRegex\RedirectMatcherRegexEntity;
+use Topdata\TopdataRedirectSW6\Entity\RedirectMatcherProductSuccessor\RedirectMatcherProductSuccessorEntity;
 
 class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
 {
     private readonly CanonicalRedirectService $inner;
-    private readonly EntityRepository $groupRepository;
-    private readonly EntityRepository $redirectRepository;
-    private readonly EntityRepository $regexRuleRepository;
+    private readonly EntityRepository $pathMapRepository;
+    private readonly EntityRepository $regexRepository;
     private readonly EntityRepository $successorRepository;
     private readonly EntityRepository $seoUrlRepository;
-    private readonly HitCounterService $hitCounter;
 
     public function __construct(
         CanonicalRedirectService $inner,
         SystemConfigService $configService,
         ExtensionDispatcher $extensionDispatcher,
-        EntityRepository $groupRepository,
-        EntityRepository $redirectRepository,
-        EntityRepository $regexRuleRepository,
+        EntityRepository $pathMapRepository,
+        EntityRepository $regexRepository,
         EntityRepository $successorRepository,
         EntityRepository $seoUrlRepository,
-        HitCounterService $hitCounter,
     ) {
         parent::__construct($configService, $extensionDispatcher);
         $this->inner = $inner;
-        $this->groupRepository = $groupRepository;
-        $this->redirectRepository = $redirectRepository;
-        $this->regexRuleRepository = $regexRuleRepository;
+        $this->pathMapRepository = $pathMapRepository;
+        $this->regexRepository = $regexRepository;
         $this->successorRepository = $successorRepository;
         $this->seoUrlRepository = $seoUrlRepository;
-        $this->hitCounter = $hitCounter;
     }
 
-    public function getRedirect(Request $request): ?\Symfony\Component\HttpFoundation\Response
+    public function getRedirect(Request $request): ?Response
     {
         $requestUri = (string) $request->get('sw-original-request-uri');
         $requestBase = $request->getPathInfo();
         $salesChannelId = $request->get('sw-sales-channel-id');
 
-        // Block overriding admin/api/widgets/store-api paths
+        // Prevent intercepting core routing blocks
         foreach (['/admin', '/api', '/widgets', '/store-api', '/_profiler'] as $prefix) {
             if (\strpos($requestBase, $prefix) === 0) {
                 return $this->inner->getRedirect($request);
@@ -976,33 +970,23 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
         $context = Context::createDefaultContext();
         $pipeline = $this->buildPipeline($salesChannelId, $context);
 
-        foreach ($pipeline as $item) {
-            if ($item instanceof RedirectGroupEntity) {
-                $redirect = $this->matchInGroup($item, $requestUri);
-                if ($redirect !== null) {
-                    $targetUrl = $redirect->getTargetUrl() ?? '/';
-                    $httpCode = $redirect->getHttpCode() ?? $item->getDefaultHttpCode();
-
-                    $this->hitCounter->hit('group', $item->getId());
-                    $this->hitCounter->hit('redirect', $redirect->getId());
-
-                    $targetUrl = $this->normalizeTargetUrl($targetUrl);
-
-                    return new RedirectResponse($targetUrl, $httpCode);
+        foreach ($pipeline as $matcher) {
+            if ($matcher instanceof RedirectMatcherPathMapEntity) {
+                $entry = $this->matchInPathMap($matcher, $requestUri);
+                if ($entry !== null) {
+                    $targetPath = $entry->getTargetPath() ?? '/';
+                    $httpCode = $entry->getHttpCode() ?? $matcher->getDefaultHttpCode();
+                    return new RedirectResponse($this->normalizeTargetPath($targetPath), $httpCode);
                 }
-            } elseif ($item instanceof RegexRuleEntity) {
-                $targetUrl = $this->matchRegex($item, $requestUri);
-                if ($targetUrl !== null) {
-                    $this->hitCounter->hit('regex_rule', $item->getId());
-                    $targetUrl = $this->normalizeTargetUrl($targetUrl);
-                    return new RedirectResponse($targetUrl, $item->getHttpCode());
+            } elseif ($matcher instanceof RedirectMatcherRegexEntity) {
+                $targetPath = $this->matchRegex($matcher, $requestUri);
+                if ($targetPath !== null) {
+                    return new RedirectResponse($this->normalizeTargetPath($targetPath), $matcher->getHttpCode());
                 }
-            } elseif ($item instanceof SuccessorRedirectEntity) {
-                $targetUrl = $this->matchSuccessor($item, $requestUri, $context);
-                if ($targetUrl !== null) {
-                    $this->hitCounter->hit('successor_redirect', $item->getId());
-                    $targetUrl = $this->normalizeTargetUrl($targetUrl);
-                    return new RedirectResponse($targetUrl, $item->getHttpCode());
+            } elseif ($matcher instanceof RedirectMatcherProductSuccessorEntity) {
+                $targetPath = $this->matchProductSuccessor($matcher, $requestUri, $context);
+                if ($targetPath !== null) {
+                    return new RedirectResponse($this->normalizeTargetPath($targetPath), $matcher->getHttpCode());
                 }
             }
         }
@@ -1011,11 +995,11 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
     }
 
     /**
-     * @return array<int, RedirectGroupEntity|RegexRuleEntity|SuccessorRedirectEntity>
+     * @return array<int, RedirectMatcherPathMapEntity|RedirectMatcherRegexEntity|RedirectMatcherProductSuccessorEntity>
      */
     private function buildPipeline(?string $salesChannelId, Context $context): array
     {
-        $groups = $this->groupRepository->search(
+        $maps = $this->pathMapRepository->search(
             (new Criteria())
                 ->addFilter(new EqualsFilter('enabled', true))
                 ->addFilter(new OrFilter([
@@ -1023,11 +1007,11 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
                     new EqualsFilter('salesChannelId', null),
                 ]))
                 ->addSorting(new FieldSorting('priority', 'ASC'))
-                ->addAssociations(['redirects']),
+                ->addAssociations(['entries']),
             $context
         )->getElements();
 
-        $regexRules = $this->regexRuleRepository->search(
+        $regexes = $this->regexRepository->search(
             (new Criteria())
                 ->addFilter(new EqualsFilter('enabled', true))
                 ->addFilter(new OrFilter([
@@ -1046,112 +1030,44 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
             $context
         )->getElements();
 
-        // Merge into unified pipeline sorted by priority
-        $pipeline = array_merge($groups, $regexRules, $successors);
+        $pipeline = array_merge($maps, $regexes, $successors);
 
-        \usort($pipeline, function (RedirectGroupEntity|RegexRuleEntity|SuccessorRedirectEntity $a, RedirectGroupEntity|RegexRuleEntity|SuccessorRedirectEntity $b): int {
+        \usort($pipeline, function (
+            RedirectMatcherPathMapEntity|RedirectMatcherRegexEntity|RedirectMatcherProductSuccessorEntity $a,
+            RedirectMatcherPathMapEntity|RedirectMatcherRegexEntity|RedirectMatcherProductSuccessorEntity $b
+        ): int {
             return $a->getPriority() <=> $b->getPriority();
         });
 
         return $pipeline;
     }
 
-    private function matchSuccessor(SuccessorRedirectEntity $rule, string $requestUri, Context $context): ?string
+    private function matchInPathMap(RedirectMatcherPathMapEntity $map, string $requestUri): ?\Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMapEntry\RedirectMatcherPathMapEntryEntity
     {
-        $productNumber = null;
-
-        // Strategy 1: Try exact URL match
-        if ($rule->getSourceUrl() !== null) {
-            $srcUrl = $rule->getSourceUrl();
-            if ($srcUrl === $requestUri || $srcUrl === '/' . \ltrim($requestUri, '/')) {
-                $productNumber = $rule->getOldProductNumber();
-            }
-        }
-
-        // Strategy 2: Try regex extraction
-        if ($productNumber === null && $rule->getRegex() !== null) {
-            $delimiter = '@';
-            $regex = $rule->getRegex();
-            if (!\str_starts_with($regex, $delimiter)) {
-                $regex = $delimiter . $regex . $delimiter;
-            }
-            try {
-                if (\preg_match($regex, $requestUri, $matches)) {
-                    $productNumber = \preg_replace($regex, $rule->getOldProductNumber(), $requestUri);
-                    // oldProductNumber may contain $1 references
-                    if ($productNumber === null) {
-                        return null;
-                    }
-                }
-            } catch (\Throwable) {
-                return null;
-            }
-        }
-
-        // Strategy 3: Check if the request URI literally contains the old product number
-        if ($productNumber === null) {
-            $oldNum = $rule->getOldProductNumber();
-            if (\str_contains($requestUri, $oldNum)) {
-                $productNumber = $oldNum;
-            }
-        }
-
-        if ($productNumber === null) {
+        $entries = $map->getEntries();
+        if ($entries === null) {
             return null;
         }
 
-        // Resolve the new product's canonical SEO URL
-        $newProductId = $rule->getNewProductId();
-
-        $criteria = new Criteria();
-        $criteria->addFilter(new EqualsFilter('routeName', 'frontend.detail.page'));
-        $criteria->addFilter(new EqualsFilter('foreignKey', $newProductId));
-        $criteria->addFilter(new EqualsFilter('isCanonical', true));
-        $criteria->addFilter(new EqualsFilter('isDeleted', false));
-        $criteria->setLimit(1);
-
-        $seoUrl = $this->seoUrlRepository->search($criteria, $context)->first();
-
-        if ($seoUrl === null) {
-            // Fallback: redirect to the product detail page directly (SW6 will resolve)
-            return '/detail/' . $newProductId;
-        }
-
-        $path = $seoUrl->getSeoPathInfo();
-        if ($path === null || $path === '') {
-            return '/detail/' . $newProductId;
-        }
-
-        return '/' . \ltrim($path, '/');
-    }
-
-    private function matchInGroup(RedirectGroupEntity $group, string $requestUri): ?\Topdata\TopdataRedirectSW6\Entity\Redirect\RedirectEntity
-    {
-        $redirects = $group->getRedirects();
-        if ($redirects === null) {
-            return null;
-        }
-
-        foreach ($redirects as $redirect) {
-            if (!$redirect->isEnabled()) {
+        foreach ($entries as $entry) {
+            if (!$entry->isEnabled()) {
                 continue;
             }
 
-            $sourceUrl = $redirect->getSourceUrl();
-            if ($sourceUrl === $requestUri || $sourceUrl === '/' . \ltrim($requestUri, '/')) {
-                return $redirect;
+            $sourcePath = $entry->getSourcePath();
+            if ($sourcePath === $requestUri || $sourcePath === '/' . \ltrim($requestUri, '/')) {
+                return $entry;
             }
         }
 
         return null;
     }
 
-    private function matchRegex(RegexRuleEntity $rule, string $requestUri): ?string
+    private function matchRegex(RedirectMatcherRegexEntity $matcher, string $requestUri): ?string
     {
-        $regex = $rule->getRegex();
-
-        // Auto-add delimiters if not present
+        $regex = $matcher->getRegex();
         $delimiter = '@';
+
         if (!\str_starts_with($regex, $delimiter)) {
             $regex = $delimiter . $regex . $delimiter;
         }
@@ -1164,331 +1080,96 @@ class CanonicalRedirectServiceDecorator extends CanonicalRedirectService
             return null;
         }
 
-        $targetUrl = \preg_replace($regex, $rule->getReplacement(), $requestUri);
+        $targetPath = \preg_replace($regex, $matcher->getReplacement(), $requestUri);
 
-        if ($targetUrl === null || $targetUrl === '' || $targetUrl === $requestUri) {
+        if ($targetPath === null || $targetPath === '' || $targetPath === $requestUri) {
             return null;
         }
 
-        return $targetUrl;
+        return $targetPath;
     }
 
-    private function normalizeTargetUrl(string $targetUrl): string
+    private function matchProductSuccessor(RedirectMatcherProductSuccessorEntity $matcher, string $requestUri, Context $context): ?string
     {
-        if (\str_starts_with($targetUrl, 'http:') || \str_starts_with($targetUrl, 'https:')) {
-            return $targetUrl;
-        }
+        $productNumber = null;
 
-        if (\str_starts_with($targetUrl, 'www.')) {
-            return 'http://' . $targetUrl;
-        }
-
-        if (!\str_starts_with($targetUrl, '/')) {
-            return '/' . $targetUrl;
-        }
-
-        return $targetUrl;
-    }
-}
-```
-
----
-
-### Phase 2.2b: Redis Rule-Hit Counting
-
-An optional Redis-backed hit counter that records how many times each redirect rule is matched. Useful for analytics, identifying dead rules, and measuring redirect traffic.
-
-**Key design decisions:**
-- Counts are stored in Redis (fast, no DB writes on the hot path) using `INCR` on keys: `tdr:hit:{entityType}:{entityId}`
-- Entity types: `group`, `redirect`, `regex_rule`, `successor_redirect`
-- Counts are never deleted on rule update/delete — they accumulate. A CLI command provides reset functionality.
-- The feature is opt-in via `config.xml` (`enableRedisHitCounting`). When disabled, the `HitCounterService` becomes a no-op.
-- Shopware bundles a Redis connection natively. The plugin expects a configured `redis` connection — if unavailable, the counter degrades gracefully (logs a warning, no-ops).
-
-**Integration into the pipeline:** The `CanonicalRedirectServiceDecorator` calls `$this->hitCounter->hit(...)` for each entity type after a successful match. The hit counter is the **last action** before returning the `RedirectResponse` — it must never delay or break the redirect.
-
----
-
-#### [NEW FILE] `src/Service/HitCounterService.php`
-
-```php
-<?php declare(strict_types=1);
-
-namespace Topdata\TopdataRedirectSW6\Service;
-
-use Psr\Log\LoggerInterface;
-use Shopware\Core\Framework\Adapter\Cache\Redis\RedisConnection;
-
-class HitCounterService
-{
-    private const KEY_PREFIX = 'tdr:hit';
-
-    private readonly ?\Redis $redis;
-
-    public function __construct(
-        ?RedisConnection $redisConnection,
-        private readonly LoggerInterface $logger,
-        private readonly bool $enabled,
-    ) {
-        $this->redis = $redisConnection?->getRedis();
-    }
-
-    public function hit(string $entityType, string $entityId): void
-    {
-        if (!$this->enabled || $this->redis === null) {
-            return;
-        }
-
-        try {
-            $key = \sprintf('%s:%s:%s', self::KEY_PREFIX, $entityType, $entityId);
-            $this->redis->incr($key);
-        } catch (\Throwable $e) {
-            $this->logger->warning('HitCounterService: Redis INCR failed', [
-                'exception' => $e->getMessage(),
-                'entityType' => $entityType,
-                'entityId' => $entityId,
-            ]);
-        }
-    }
-
-    public function get(string $entityType, string $entityId): int
-    {
-        if ($this->redis === null) {
-            return 0;
-        }
-
-        try {
-            $key = \sprintf('%s:%s:%s', self::KEY_PREFIX, $entityType, $entityId);
-            $val = $this->redis->get($key);
-
-            return $val !== false ? (int) $val : 0;
-        } catch (\Throwable) {
-            return 0;
-        }
-    }
-
-    /**
-     * @return array<string, int> keyed by entity ID
-     */
-    public function getAll(string $entityType): array
-    {
-        if ($this->redis === null) {
-            return [];
-        }
-
-        try {
-            $pattern = \sprintf('%s:%s:*', self::KEY_PREFIX, $entityType);
-            $keys = $this->redis->keys($pattern);
-            if ($keys === false || \count($keys) === 0) {
-                return [];
-            }
-
-            $result = [];
-            $prefixLen = \strlen(self::KEY_PREFIX) + 1 + \strlen($entityType) + 1;
-
-            $values = $this->redis->mget($keys);
-            if ($values === false) {
-                return [];
-            }
-
-            foreach ($keys as $i => $key) {
-                $entityId = \substr($key, $prefixLen);
-                $result[$entityId] = isset($values[$i]) ? (int) $values[$i] : 0;
-            }
-
-            return $result;
-        } catch (\Throwable) {
-            return [];
-        }
-    }
-
-    public function reset(string $entityType, string $entityId): void
-    {
-        if ($this->redis === null) {
-            return;
-        }
-
-        try {
-            $key = \sprintf('%s:%s:%s', self::KEY_PREFIX, $entityType, $entityId);
-            $this->redis->del($key);
-        } catch (\Throwable) {
-        }
-    }
-
-    public function resetAll(?string $entityType = null): void
-    {
-        if ($this->redis === null) {
-            return;
-        }
-
-        try {
-            $pattern = $entityType !== null
-                ? \sprintf('%s:%s:*', self::KEY_PREFIX, $entityType)
-                : \sprintf('%s:*', self::KEY_PREFIX);
-
-            $keys = $this->redis->keys($pattern);
-            if ($keys !== false && \count($keys) > 0) {
-                $this->redis->del($keys);
-            }
-        } catch (\Throwable) {
-        }
-    }
-
-    public function isAvailable(): bool
-    {
-        return $this->enabled && $this->redis !== null;
-    }
-}
-```
-
----
-
-#### [NEW FILE] `src/Command/HitStatsCommand.php`
-
-```php
-<?php declare(strict_types=1);
-
-namespace Topdata\TopdataRedirectSW6\Command;
-
-use Shopware\Core\Framework\Context;
-use Shopware\Core\Framework\DataAbstractionLayer\EntityRepository;
-use Shopware\Core\Framework\DataAbstractionLayer\Search\Criteria;
-use Symfony\Component\Console\Attribute\AsCommand;
-use Symfony\Component\Console\Command\Command;
-use Symfony\Component\Console\Input\InputInterface;
-use Symfony\Component\Console\Input\InputOption;
-use Symfony\Component\Console\Output\OutputInterface;
-use Topdata\TopdataFoundationSW6\Util\CliLogger;
-use Topdata\TopdataRedirectSW6\Service\HitCounterService;
-
-#[AsCommand(
-    name: 'topdata:redirect:hit-stats',
-    description: 'Show or reset Redis hit counters for redirect rules'
-)]
-class HitStatsCommand extends Command
-{
-    public function __construct(
-        private readonly HitCounterService $hitCounter,
-        private readonly EntityRepository $groupRepository,
-        private readonly EntityRepository $redirectRepository,
-        private readonly EntityRepository $regexRuleRepository,
-        private readonly EntityRepository $successorRepository,
-    ) {
-        parent::__construct();
-    }
-
-    protected function configure(): void
-    {
-        $this->addOption('reset', null, InputOption::VALUE_NONE, 'Reset all hit counters');
-        $this->addOption('type', null, InputOption::VALUE_REQUIRED, 'Filter by type: group, redirect, regex_rule, successor_redirect');
-        $this->addOption('min', null, InputOption::VALUE_REQUIRED, 'Minimum hits to display', '0');
-    }
-
-    protected function execute(InputInterface $input, OutputInterface $output): int
-    {
-        CliLogger::setCliStyle($input, $output);
-        CliLogger::title('Redirect Rule Hit Statistics');
-
-        if (!$this->hitCounter->isAvailable()) {
-            CliLogger::warning('Redis hit counting is disabled or unavailable.');
-            return Command::FAILURE;
-        }
-
-        if ($input->getOption('reset')) {
-            $type = $input->getOption('type');
-            $this->hitCounter->resetAll($type);
-            $label = $type ? "all '{$type}' counters" : 'all counters';
-            CliLogger::success("Reset {$label}.");
-            return Command::SUCCESS;
-        }
-
-        $minHits = (int) $input->getOption('min');
-        $typeFilter = $input->getOption('type');
-        $context = Context::createDefaultContext();
-
-        $sections = [];
-
-        if ($typeFilter === null || $typeFilter === 'group') {
-            $sections[] = $this->buildGroupSection($context, $minHits);
-        }
-        if ($typeFilter === null || $typeFilter === 'regex_rule') {
-            $sections[] = $this->buildRegexSection($context, $minHits);
-        }
-        if ($typeFilter === null || $typeFilter === 'successor_redirect') {
-            $sections[] = $this->buildSuccessorSection($context, $minHits);
-        }
-
-        $sections = \array_filter($sections);
-
-        if (\count($sections) === 0) {
-            CliLogger::info('No rules with hits found.');
-        } else {
-            foreach ($sections as $section) {
-                CliLogger::writeln($section);
+        // Strategy 1: Exact path match
+        if ($matcher->getSourcePath() !== null) {
+            $srcPath = $matcher->getSourcePath();
+            if ($srcPath === $requestUri || $srcPath === '/' . \ltrim($requestUri, '/')) {
+                $productNumber = $matcher->getOldProductNumber();
             }
         }
 
-        return Command::SUCCESS;
-    }
-
-    private function buildGroupSection(Context $context, int $minHits): ?string
-    {
-        $groups = $this->groupRepository->search(new Criteria(), $context)->getElements();
-        $type = 'group';
-        $lines = [];
-
-        foreach ($groups as $group) {
-            $hits = $this->hitCounter->get($type, $group->getId());
-            if ($hits >= $minHits) {
-                $lines[] = \sprintf('  [GROUP] %s (ID: %s) — %d hits', $group->getName(), $group->getId(), $hits);
+        // Strategy 2: Regex extraction
+        if ($productNumber === null && $matcher->getRegex() !== null) {
+            $delimiter = '@';
+            $regex = $matcher->getRegex();
+            if (!\str_starts_with($regex, $delimiter)) {
+                $regex = $delimiter . $regex . $delimiter;
+            }
+            try {
+                if (\preg_match($regex, $requestUri)) {
+                    $productNumber = \preg_replace($regex, $matcher->getOldProductNumber(), $requestUri);
+                    if ($productNumber === null) {
+                        return null;
+                    }
+                }
+            } catch (\Throwable) {
+                return null;
             }
         }
 
-        if (\count($lines) === 0) {
+        // Strategy 3: Substring check
+        if ($productNumber === null) {
+            $oldNum = $matcher->getOldProductNumber();
+            if (\str_contains($requestUri, $oldNum)) {
+                $productNumber = $oldNum;
+            }
+        }
+
+        if ($productNumber === null) {
             return null;
         }
 
-        return "--- Redirect Groups ---\n" . \implode("\n", $lines);
+        $newProductId = $matcher->getNewProductId();
+
+        $criteria = new Criteria();
+        $criteria->addFilter(new EqualsFilter('routeName', 'frontend.detail.page'));
+        $criteria->addFilter(new EqualsFilter('foreignKey', $newProductId));
+        $criteria->addFilter(new EqualsFilter('isCanonical', true));
+        $criteria->addFilter(new EqualsFilter('isDeleted', false));
+        $criteria->setLimit(1);
+
+        $seoUrl = $this->seoUrlRepository->search($criteria, $context)->first();
+
+        if ($seoUrl === null) {
+            return '/detail/' . $newProductId;
+        }
+
+        $path = $seoUrl->getSeoPathInfo();
+        if ($path === null || $path === '') {
+            return '/detail/' . $newProductId;
+        }
+
+        return '/' . \ltrim($path, '/');
     }
 
-    private function buildRegexSection(Context $context, int $minHits): ?string
+    private function normalizeTargetPath(string $targetPath): string
     {
-        $rules = $this->regexRuleRepository->search(new Criteria(), $context)->getElements();
-        $type = 'regex_rule';
-        $lines = [];
-
-        foreach ($rules as $rule) {
-            $hits = $this->hitCounter->get($type, $rule->getId());
-            if ($hits >= $minHits) {
-                $lines[] = \sprintf('  [REGEX] %s (ID: %s) — %d hits', $rule->getName(), $rule->getId(), $hits);
-            }
+        if (\str_starts_with($targetPath, 'http:') || \str_starts_with($targetPath, 'https:')) {
+            return $targetPath;
         }
 
-        if (\count($lines) === 0) {
-            return null;
+        if (\str_starts_with($targetPath, 'www.')) {
+            return 'http://' . $targetPath;
         }
 
-        return "--- Regex Rules ---\n" . \implode("\n", $lines);
-    }
-
-    private function buildSuccessorSection(Context $context, int $minHits): ?string
-    {
-        $successors = $this->successorRepository->search(new Criteria(), $context)->getElements();
-        $type = 'successor_redirect';
-        $lines = [];
-
-        foreach ($successors as $successor) {
-            $hits = $this->hitCounter->get($type, $successor->getId());
-            if ($hits >= $minHits) {
-                $lines[] = \sprintf('  [SUCCESSOR] %s (ID: %s) — %d hits', $successor->getName(), $successor->getId(), $hits);
-            }
+        if (!\str_starts_with($targetPath, '/')) {
+            return '/' . $targetPath;
         }
 
-        if (\count($lines) === 0) {
-            return null;
-        }
-
-        return "--- Successor Redirects ---\n" . \implode("\n", $lines);
+        return $targetPath;
     }
 }
 ```
@@ -1496,8 +1177,6 @@ class HitStatsCommand extends Command
 ---
 
 #### [MODIFY] `src/Resources/config/services.xml`
-
-Replace the entire file:
 
 ```xml
 <?xml version="1.0" ?>
@@ -1507,27 +1186,20 @@ Replace the entire file:
 
     <services>
         <!-- Entity Definitions -->
-        <service id="Topdata\TopdataRedirectSW6\Entity\RedirectGroup\RedirectGroupDefinition">
-            <tag name="shopware.entity.definition" entity="tdr_redirect_group"/>
+        <service id="Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMap\RedirectMatcherPathMapDefinition">
+            <tag name="shopware.entity.definition" entity="tdr_redirect_matcher_path_map"/>
         </service>
 
-        <service id="Topdata\TopdataRedirectSW6\Entity\Redirect\RedirectDefinition">
-            <tag name="shopware.entity.definition" entity="tdr_redirect"/>
+        <service id="Topdata\TopdataRedirectSW6\Entity\RedirectMatcherPathMapEntry\RedirectMatcherPathMapEntryDefinition">
+            <tag name="shopware.entity.definition" entity="tdr_redirect_matcher_path_map_entry"/>
         </service>
 
-        <service id="Topdata\TopdataRedirectSW6\Entity\RegexRule\RegexRuleDefinition">
-            <tag name="shopware.entity.definition" entity="tdr_regex_rule"/>
+        <service id="Topdata\TopdataRedirectSW6\Entity\RedirectMatcherRegex\RedirectMatcherRegexDefinition">
+            <tag name="shopware.entity.definition" entity="tdr_redirect_matcher_regex"/>
         </service>
 
-        <service id="Topdata\TopdataRedirectSW6\Entity\SuccessorRedirect\SuccessorRedirectDefinition">
-            <tag name="shopware.entity.definition" entity="tdr_successor_redirect"/>
-        </service>
-
-        <!-- Redis Hit Counting -->
-        <service id="Topdata\TopdataRedirectSW6\Service\HitCounterService">
-            <argument type="service" id="Shopware\Core\Framework\Adapter\Cache\Redis\RedisConnection" on-invalid="null"/>
-            <argument type="service" id="logger"/>
-            <argument>%TopdataRedirectSW6.config.enableRedisHitCounting%</argument>
+        <service id="Topdata\TopdataRedirectSW6\Entity\RedirectMatcherProductSuccessor\RedirectMatcherProductSuccessorDefinition">
+            <tag name="shopware.entity.definition" entity="tdr_redirect_matcher_product_successor"/>
         </service>
 
         <!-- Core Decorator -->
@@ -1537,48 +1209,25 @@ Replace the entire file:
             <argument type="service" id="Topdata\TopdataRedirectSW6\Decorator\CanonicalRedirectServiceDecorator.inner"/>
             <argument type="service" id="Shopware\Core\System\SystemConfig\SystemConfigService"/>
             <argument type="service" id="Shopware\Core\Framework\Extensions\ExtensionDispatcher"/>
-            <argument type="service" id="tdr_redirect_group.repository"/>
-            <argument type="service" id="tdr_redirect.repository"/>
-            <argument type="service" id="tdr_regex_rule.repository"/>
-            <argument type="service" id="tdr_successor_redirect.repository"/>
+            <argument type="service" id="tdr_redirect_matcher_path_map.repository"/>
+            <argument type="service" id="tdr_redirect_matcher_path_map_entry.repository"/>
+            <argument type="service" id="tdr_redirect_matcher_regex.repository"/>
+            <argument type="service" id="tdr_redirect_matcher_product_successor.repository"/>
             <argument type="service" id="seo_url.repository"/>
-            <argument type="service" id="Topdata\TopdataRedirectSW6\Service\HitCounterService"/>
         </service>
 
         <!-- CLI Commands -->
         <service id="Topdata\TopdataRedirectSW6\Command\ImportRedirectCommand">
-            <argument type="service" id="tdr_redirect_group.repository"/>
-            <argument type="service" id="tdr_redirect.repository"/>
+            <argument type="service" id="tdr_redirect_matcher_path_map.repository"/>
+            <argument type="service" id="tdr_redirect_matcher_path_map_entry.repository"/>
             <argument type="service" id="Doctrine\DBAL\Connection"/>
             <tag name="console.command"/>
         </service>
 
         <service id="Topdata\TopdataRedirectSW6\Command\ListRulesCommand">
-            <argument type="service" id="tdr_redirect_group.repository"/>
-            <argument type="service" id="tdr_regex_rule.repository"/>
+            <argument type="service" id="tdr_redirect_matcher_path_map.repository"/>
+            <argument type="service" id="tdr_redirect_matcher_regex.repository"/>
             <tag name="console.command"/>
-        </service>
-
-        <service id="Topdata\TopdataRedirectSW6\Command\HitStatsCommand">
-            <argument type="service" id="Topdata\TopdataRedirectSW6\Service\HitCounterService"/>
-            <argument type="service" id="tdr_redirect_group.repository"/>
-            <argument type="service" id="tdr_redirect.repository"/>
-            <argument type="service" id="tdr_regex_rule.repository"/>
-            <argument type="service" id="tdr_successor_redirect.repository"/>
-            <tag name="console.command"/>
-        </service>
-
-        <!-- Clean up skeleton services -->
-        <service id="Topdata\TopdataRedirectSW6\Controller\StorefrontExampleController" public="true">
-            <call method="setContainer">
-                <argument type="service" id="service_container"/>
-            </call>
-        </service>
-
-        <service id="Topdata\TopdataRedirectSW6\Controller\AdminApiExampleController" public="true">
-            <call method="setContainer">
-                <argument type="service" id="service_container"/>
-            </call>
         </service>
     </services>
 </container>
@@ -1587,8 +1236,6 @@ Replace the entire file:
 ---
 
 #### [MODIFY] `src/Resources/config/config.xml`
-
-Replace with meaningful configuration:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -1607,20 +1254,6 @@ Replace with meaningful configuration:
             <defaultValue>true</defaultValue>
         </input-field>
     </card>
-
-    <card>
-        <title>Redis Hit Counting</title>
-        <title lang="de-DE">Redis-Trefferzählung</title>
-
-        <input-field type="bool">
-            <name>enableRedisHitCounting</name>
-            <label>Enable Redis hit counting for redirect rules</label>
-            <label lang="de-DE">Redis-Trefferzählung für Weiterleitungsregeln aktivieren</label>
-            <description>When enabled, each matched rule increments a Redis counter (requires a configured Redis connection). View stats via 'bin/console topdata:redirect:hit-stats'.</description>
-            <description lang="de-DE">Wenn aktiviert, wird bei jeder getroffenen Regel ein Redis-Zähler erhöht (erfordert eine konfigurierte Redis-Verbindung). Statistiken anzeigen mit 'bin/console topdata:redirect:hit-stats'.</description>
-            <defaultValue>false</defaultValue>
-        </input-field>
-    </card>
 </config>
 ```
 
@@ -1628,7 +1261,7 @@ Replace with meaningful configuration:
 
 ### Phase 2.3: Admin UI (Vue.js)
 
-This phase requires significant frontend work. The admin module structure mirrors the entity hierarchy.
+The administration module reflects the updated matcher entity models.
 
 **Directory structure:**
 ```
@@ -1640,53 +1273,44 @@ src/Resources/app/administration/src/
 │       ├── snippet/
 │       │   ├── de-DE.json
 │       │   └── en-GB.json
-│               ├── page/
+│       ├── page/
 │       │   ├── topdata-redirect-overview/
 │       │   │   ├── index.js
 │       │   │   └── index.html.twig
-│       │   ├── topdata-redirect-group-detail/
+│       │   ├── topdata-redirect-path-map-detail/
 │       │   │   ├── index.js
 │       │   │   └── index.html.twig
 │       │   ├── topdata-redirect-regex-detail/
 │       │   │   ├── index.js
 │       │   │   └── index.html.twig
-│       │   └── topdata-redirect-successor-detail/
+│       │   └── topdata-redirect-product-successor-detail/
 │       │       ├── index.js
 │       │       └── index.html.twig
 │       └── component/
 │           ├── topdata-redirect-grid/
 │           │   ├── index.js
 │           │   └── index.html.twig
-│           └── topdata-redirect-group-priority/
-│               ├── index.js
-│               └── index.html.twig
 ```
 
 **Key features of each page:**
 
 **Overview page:**
-- Three sections: "Redirect Groups", "Regex Rules", "Successor Redirects"
-- Each shows a sortable grid with priority column
-- Drag-and-drop to reorder priority (inline edit)
-- Add/delete actions
-- **Hit count column** (if Redis hit counting is enabled): shows the number of hits per rule, fetched via the HitCounterService API
+- Three pipeline sections: "Path Maps", "Regex Rules", and "Product Successor Rules".
+- Each section features a sortable grid showing priority columns.
+- Supports drag-and-drop mechanics to reorder rule priority.
 
-**Group detail page:**
-- Group metadata (name, priority, default HTTP code, query params handling, sales channel)
-- Nested grid of Redirect entries within the group
-- "Add Redirect" button → inline form
-- Import redirects from the old `ScopPlatformRedirecter` plugin's table
+**Path Map detail page:**
+- Management of map metadata (name, priority, default HTTP code, query parameter handling, sales channel isolation).
+- Nested grid representing standard `RedirectMatcherPathMapEntry` listings.
+- Support for inline editing and creation of manual mapping rows.
 
 **Regex detail page:**
-- Name, regex pattern, replacement, HTTP code, priority, query params handling, sales channel
-- Test button to try the regex against a sample URL
+- Inputs for matcher regex, translation replacement, HTTP status codes, and priority sorting.
 
-**Component: Priority grid:**
-- Reusable sortable grid with drag-and-drop
-- Columns: priority, name/url, http code, enabled, actions
-- AJAX save on reorder
+**Product Successor detail page:**
+- Association inputs mapping a custom legacy product number to a dynamic product target within Shopware's standard catalog.
 
-The admin module requires a Vite build. After creating the files, run:
+Compile the assets utilizing:
 ```bash
 composer build:js:admin
 ```
@@ -1694,10 +1318,6 @@ composer build:js:admin
 ---
 
 ### Phase 2.4: CLI Commands
-
-#### [MODIFY] `src/Command/ExampleCommand.php` → repurpose or delete
-
-Create two meaningful commands:
 
 #### [NEW FILE] `src/Command/ImportRedirectCommand.php`
 
@@ -1719,13 +1339,13 @@ use Topdata\TopdataFoundationSW6\Util\CliLogger;
 
 #[AsCommand(
     name: 'topdata:redirect:import',
-    description: 'Import redirects from ScopPlatformRedirecter plugin'
+    description: 'Import redirects from ScopPlatformRedirecter plugin into Path Maps'
 )]
 class ImportRedirectCommand extends Command
 {
     public function __construct(
-        private readonly EntityRepository $groupRepository,
-        private readonly EntityRepository $redirectRepository,
+        private readonly EntityRepository $pathMapRepository,
+        private readonly EntityRepository $entryRepository,
         private readonly Connection $connection,
     ) {
         parent::__construct();
@@ -1733,18 +1353,17 @@ class ImportRedirectCommand extends Command
 
     protected function configure(): void
     {
-        $this->addOption('dry-run', null, InputOption::VALUE_NONE, 'Only count, do not import');
+        $this->addOption('dry-run', null, InputOption::VALUE_NONE, 'Count records without modifying the database');
     }
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         CliLogger::setCliStyle($input, $output);
-        CliLogger::title('Import redirects from ScopPlatformRedirecter');
+        CliLogger::title('Import Legacy Redirects');
 
-        // Check if old table exists
         $schema = $this->connection->createSchemaManager();
         if (!$schema->tablesExist(['scop_platform_redirecter_redirect'])) {
-            CliLogger::warning('Table scop_platform_redirecter_redirect does not exist. Nothing to import.');
+            CliLogger::warning('Table scop_platform_redirecter_redirect was not detected. Skipping import.');
             return Command::SUCCESS;
         }
 
@@ -1753,20 +1372,19 @@ class ImportRedirectCommand extends Command
         );
 
         if ($count === 0) {
-            CliLogger::info('No enabled redirects found in old plugin.');
+            CliLogger::info('No enabled redirects found to import.');
             return Command::SUCCESS;
         }
 
-        CliLogger::info("Found {$count} enabled redirects to import.");
+        CliLogger::info("Detected {$count} active legacy redirects to process.");
 
         if ($input->getOption('dry-run')) {
             return Command::SUCCESS;
         }
 
-        // Create a default group for imported redirects
-        $groupId = Uuid::randomHex();
-        $this->groupRepository->create([[
-            'id' => $groupId,
+        $mapId = Uuid::randomHex();
+        $this->pathMapRepository->create([[
+            'id' => $mapId,
             'name' => 'Imported from ScopPlatformRedirecter',
             'priority' => 0,
             'defaultHttpCode' => 301,
@@ -1774,14 +1392,13 @@ class ImportRedirectCommand extends Command
             'enabled' => true,
         ]], Context::createDefaultContext());
 
-        // Batch fetch and insert
         $rows = $this->connection->fetchAllAssociative(
-            'SELECT sourceURL, targetURL, httpCode, queryParamsHandling, salesChannelId, enabled
+            'SELECT sourceURL, targetURL, httpCode, enabled 
              FROM scop_platform_redirecter_redirect WHERE enabled = 1'
         );
 
         $batchSize = 100;
-        $batches = array_chunk($rows, $batchSize);
+        $batches = \array_chunk($rows, $batchSize);
         $imported = 0;
 
         foreach ($batches as $batch) {
@@ -1789,19 +1406,19 @@ class ImportRedirectCommand extends Command
             foreach ($batch as $row) {
                 $items[] = [
                     'id' => Uuid::randomHex(),
-                    'groupId' => $groupId,
-                    'sourceUrl' => $row['sourceURL'],
-                    'targetUrl' => $row['targetURL'],
+                    'pathMapId' => $mapId,
+                    'sourcePath' => $row['sourceURL'],
+                    'targetPath' => $row['targetURL'],
                     'httpCode' => $row['httpCode'] ? (int) $row['httpCode'] : null,
                     'enabled' => (bool) $row['enabled'],
                 ];
             }
-            $this->redirectRepository->create($items, Context::createDefaultContext());
-            $imported += count($items);
-            CliLogger::progress($imported, $count, 'Importing redirects');
+            $this->entryRepository->create($items, Context::createDefaultContext());
+            $imported += \count($items);
+            CliLogger::progress($imported, $count, 'Importing redirect mappings');
         }
 
-        CliLogger::success("Imported {$imported} redirects into group 'Imported from ScopPlatformRedirecter'.");
+        CliLogger::success("Import completed: {$imported} mappings stored under Path Map ID '{$mapId}'.");
         return Command::SUCCESS;
     }
 }
@@ -1829,13 +1446,13 @@ use Topdata\TopdataFoundationSW6\Util\CliLogger;
 
 #[AsCommand(
     name: 'topdata:redirect:list',
-    description: 'List all redirect groups and regex rules in pipeline order'
+    description: 'List all active redirect matchers ordered by pipeline priority'
 )]
 class ListRulesCommand extends Command
 {
     public function __construct(
-        private readonly EntityRepository $groupRepository,
-        private readonly EntityRepository $regexRuleRepository,
+        private readonly EntityRepository $pathMapRepository,
+        private readonly EntityRepository $regexRepository,
     ) {
         parent::__construct();
     }
@@ -1843,49 +1460,56 @@ class ListRulesCommand extends Command
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         CliLogger::setCliStyle($input, $output);
-        CliLogger::title('Redirect Pipeline');
+        CliLogger::title('Active Matcher Pipeline');
 
         $context = Context::createDefaultContext();
 
-        // Fetch groups
-        $groups = $this->groupRepository->search(
+        $maps = $this->pathMapRepository->search(
             (new Criteria())
                 ->addFilter(new EqualsFilter('enabled', true))
                 ->addSorting(new FieldSorting('priority', 'ASC'))
-                ->addAssociations(['redirects']),
+                ->addAssociations(['entries']),
             $context
         );
 
-        // Fetch regex rules
-        $regexRules = $this->regexRuleRepository->search(
+        $regexes = $this->regexRepository->search(
             (new Criteria())
                 ->addFilter(new EqualsFilter('enabled', true))
                 ->addSorting(new FieldSorting('priority', 'ASC')),
             $context
         );
 
-        // Build combined pipeline
         $pipeline = [];
-        foreach ($groups as $group) {
-            $pipeline[] = ['type' => 'GROUP', 'priority' => $group->getPriority(), 'name' => $group->getName(), 'count' => $group->getRedirects()?->count() ?? 0];
+        foreach ($maps as $map) {
+            $pipeline[] = [
+                'type' => 'PATH_MAP',
+                'priority' => $map->getPriority(),
+                'name' => $map->getName(),
+                'count' => $map->getEntries()?->count() ?? 0
+            ];
         }
-        foreach ($regexRules as $rule) {
-            $pipeline[] = ['type' => 'REGEX', 'priority' => $rule->getPriority(), 'name' => $rule->getName(), 'pattern' => $rule->getRegex()];
+        foreach ($regexes as $regex) {
+            $pipeline[] = [
+                'type' => 'REGEX',
+                'priority' => $regex->getPriority(),
+                'name' => $regex->getName(),
+                'pattern' => $regex->getRegex()
+            ];
         }
 
         \usort($pipeline, fn(array $a, array $b) => $a['priority'] <=> $b['priority']);
 
         if (empty($pipeline)) {
-            CliLogger::info('No enabled rules in the pipeline.');
+            CliLogger::info('Pipeline is empty. No matchers are configured.');
             return Command::SUCCESS;
         }
 
         foreach ($pipeline as $item) {
-            $label = \sprintf('[%s] prio=%d  %s', $item['type'], $item['priority'], $item['name']);
-            if ($item['type'] === 'GROUP') {
-                $label .= \sprintf(' (%d redirects)', $item['count']);
+            $label = \sprintf('[%s] priority=%d  %s', $item['type'], $item['priority'], $item['name']);
+            if ($item['type'] === 'PATH_MAP') {
+                $label .= \sprintf(' (%d exact paths)', $item['count']);
             } else {
-                $label .= \sprintf('  → %s', $item['pattern']);
+                $label .= \sprintf('  → Pattern: "%s"', $item['pattern']);
             }
             CliLogger::writeln($label);
         }
@@ -1895,121 +1519,33 @@ class ListRulesCommand extends Command
 }
 ```
 
-Also delete or repurpose:
-- [DELETE] `src/Command/ExampleCommand.php`
-- [DELETE] `src/Controller/StorefrontExampleController.php`
-- [DELETE] `src/Controller/AdminApiExampleController.php`
-- [DELETE] `src/Resources/views/storefront/example.html.twig`
+---
+
+### Phase 2.5: Verification & Testing
+
+#### Test Suites (PHPUnit)
+
+Generate test scenarios inside `tests/Decorator/CanonicalRedirectServiceDecoratorTest.php`:
+
+1. **Priority Pipeline Ordering Test**: Verifies that the registry of path maps and regex matchers correctly merges and respects the designated `priority` ranking.
+2. **Exact Path Mapping Test**: Confirms a registered exact path triggers a redirect and maps to the precise path configuration.
+3. **Regex Matching Test**: Evaluates replacement placeholders (e.g., matching `$1` variables) and regex patterns.
+4. **Sales Channel Isolation Test**: Verifies that matchers configured for specific sales channel boundaries do not trigger redirects on other Sales Channels.
+5. **No-Match Fallback Handling**: Confirms that when no custom matcher intercepts a request, control defaults back to the core framework canonical implementation.
+6. **Robustness on Malformed Rules**: Confirms that bad or invalid regex patterns inside the database fail gracefully, preventing store downtime.
 
 ---
 
-### Phase 2.5: Testing & Documentation
+## Future Improvement Ideas
 
-#### Test structure (PHPUnit):
+### 1. Redis Rule-Hit Counting
+For larger shops requiring performance metrics and redirect auditing, an optional Redis-backed hit counter can be introduced.
+- **Tracking Key Design:** Counts increments directly within Redis cache to avoid heavy database writes on high-volume routes using: `tdr:hit:{matcher_type}:{id}`.
+- **Command Management:** An optional console tool (`topdata:redirect:hit-stats`) to examine match frequencies or reset cache layers.
+- **Failure Tolerance:** Graceful degradation logic ensuring pipeline routing survives a Redis outage without disruption.
 
-Create `tests/TestBootstrap.php` and `tests/Decorator/CanonicalRedirectServiceDecoratorTest.php` with:
+### 2. Category Matchers (`RedirectMatcherCategory`)
+An additional pipeline peer mapping legacy category structure formats into active Shopware structural categories, resolving the dynamic category canonical target dynamically inside the matching decorator.
 
-1. **Pipeline ordering test**: Verify that groups and regex rules are merged and sorted correctly
-2. **Exact match test**: RedirectGroup with a Redirect entry matches the correct URL
-3. **Regex match test**: RegexRule matches and replaces correctly
-4. **Sales channel filter test**: Rules are only applied to matching sales channels
-5. **Fallback test**: When no rule matches, the inner service is called
-6. **Invalid regex test**: Bad regex patterns are silently skipped
 
-Also create `tests/Service/HitCounterServiceTest.php` with:
 
-7. **Hit increment test**: Calling `hit()` increments Redis counter by 1
-8. **Get/GetAll test**: Retrieve counters for specific entities or types
-9. **Reset test**: Reset single or all counters
-10. **Graceful degradation test**: Counter no-ops when Redis is unavailable or feature is disabled
-
-#### [MODIFY] `README.md`
-
-Replace with comprehensive documentation covering:
-- Plugin purpose and architecture
-- Installation and configuration
-- Managing Redirect Groups
-- Managing Regex Rules
-- Pipeline ordering (drag-and-drop)
-- Redis hit counting (enabling, viewing stats via CLI)
-- CLI commands reference
-- Importing from ScopPlatformRedirecter
-- Migration guide from old plugin
-
----
-
-## Pipeline Priority Examples
-
-### Example 1: iShop legacy URLs + manual redirects + successor products
-
-| Priority | Type | Name | Details |
-|----------|------|------|---------|
-| 0 | RedirectGroup | Manual redirects | Exact URLs: `/old-page` → `/new-page` |
-| 10 | RegexRule | iShop legacy product URLs | Pattern: `^/p/[^/]+/(\d+)p/?$` → `/detail/$1` |
-| 15 | SuccessorRedirect | Discontinued products | `1503` → `2500` (resolves SEO URL for product 2500) |
-| 20 | RedirectGroup | Auto-deleted products | Auto-generated redirects |
-
-Processing order: manual exact matches → regex iShop fallback → successor product redirects → auto-deleted product redirects.
-
-### Example 2: Regex before exact matches (override)
-
-| Priority | Type | Name | Details |
-|----------|------|------|---------|
-| 0 | RegexRule | Catch-all legacy pattern | Pattern: `^/old/(.+)$` → `/new/$1` |
-| 10 | RedirectGroup | Manual overrides | Specific exceptions to the catch-all |
-
-Processing order: catch-all regex first, then specific manual overrides.
-
-### Example 3: Successor product redirect with regex extraction
-
-| Priority | Type | Name | Details |
-|----------|------|------|---------|
-| 0 | SuccessorRedirect | iShop successor products | Regex: `^/p/[^/]+/(\d+)p/?$`, old: `$1`, new product: `2500` |
-
-A request to `/p/old-name/1503p/` matches the successor rule. The regex extracts `1503`, and because the `oldProductNumber` is a replacement pattern (`$1`), it resolves to `1503`. This is looked up conceptually — but since the rule points directly to product `2500` (the successor), it always redirects to the successor regardless of which old number was extracted. The regex just serves as the URL trigger pattern; the `oldProductNumber` field can contain `$1` references or a literal number. In this case, `oldProductNumber = $1` means "match any product number" and `newProductId` (in the DB) is the fixed successor product.
-
----
-
-## Future Extensibility
-
-The architecture supports adding new "peer" types alongside `RedirectGroup`, `RegexRule`, and `SuccessorRedirect`. For example:
-
-**CategoryRedirect**: A peer that maps old category URLs to new categories, resolving the canonical navigation SEO URL.
-
-**CustomControllerRedirect**: A peer that matches specific URL patterns and forwards to a custom controller instead of a simple redirect.
-
-Adding a new peer type means:
-1. Create migration + entity + definition
-2. Register in `services.xml`
-3. Add a match method to `CanonicalRedirectServiceDecorator` + add to pipeline
-4. Add admin UI module
-
-No existing data or logic needs to change — the new type is just another item in the `usort`-ed pipeline.
-
----
-
-## Verification
-
-After implementation, verify with:
-
-1. **Install plugin**: `bin/console plugin:install --activate TopdataRedirectSW6` + run migrations
-2. **Create a group**: via admin UI or DAL
-3. **Add redirects**: within the group, e.g., `/old-product` → `/new-product`
-4. **Create a regex rule**: e.g., `^/p/[^/]+/(\d+)p/?$` → `/detail/$1`
-5. **Create a successor redirect**: point old product number `1503` to new product ID of `2500`, with regex `^/p/[^/]+/(\d+)p/?$` and `oldProductNumber = $1`
-6. **Test URLs**:
-   - `/old-product` → 301 → `/new-product`
-   - `/p/any-name/1503p/` → 301 → `/detail/1503` (regex rule matches first at lower priority)
-   - `/p/legacy-name/2500p/` → 301 → `/correct-seo-url-for-product-2500` (successor resolves)
-   - `/unknown-page` → no redirect (falls through)
-7. **CLI**: `bin/console topdata:redirect:list`
-8. **Import**: `bin/console topdata:redirect:import`
-9. **Admin UI**: Verify drag-and-drop reordering, CRUD operations
-10. **Redis hit counting**:
-    - Enable `enableRedisHitCounting` in plugin config and configure a Redis connection in Shopware
-    - Hit a few redirect URLs, then run `bin/console topdata:redirect:hit-stats`
-    - Verify counters are incremented correctly
-    - Test `--reset` and `--type` filters
-    - Disable the config option and verify the feature degrades gracefully (no errors, no-ops)
-11. **PHPStan**: `composer phpstan` (should pass at level max)
-12. **Tests**: `composer test:unit`
