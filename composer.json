@@ -1,0 +1,39 @@
+{
+    "name":        "topdata/redirect-sw6",
+    "description": "Topdata Redirect SW6",
+    "version":     "v1.0.0",
+    "type":        "shopware-platform-plugin",
+    "license":     "MIT",
+    "authors":     [
+        {
+            "name":     "TopData Software GmbH",
+            "homepage": "https://www.topdata.de",
+            "role":     "Manufacturer"
+        }
+    ],
+    "require":     {
+        "shopware/core": "6.7.*"
+    },
+    "extra":       {
+        "shopware-plugin-class": "Topdata\\TopdataRedirectSW6\\TopdataRedirectSW6",
+        "plugin-icon": "src/Resources/config/plugin.png",
+        "copyright": "(c) by TopData Software GmbH",
+        "label":                 {
+            "en-GB": "Topdata Redirect SW6",
+            "de-DE": "Topdata Redirect SW6"
+        },
+        "description":           {
+            "en-GB": "Topdata Redirect SW6",
+            "de-DE": "Topdata Redirect SW6"
+        },
+        "manufacturerLink":      {
+            "de-DE": "https://www.topdata.de",
+            "en-GB": "https://www.topdata.de"
+        }
+    },
+    "autoload":    {
+        "psr-4": {
+            "Topdata\\TopdataRedirectSW6\\": "src/"
+        }
+    }
+}
